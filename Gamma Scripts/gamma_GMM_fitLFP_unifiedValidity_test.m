@@ -404,23 +404,35 @@ set(gca,"FontSize",28)
 % ax.LineWidth=4;
 % ax.TickLength=[0.05,0.025];
 
-%% Gaussian Mixture Model  (REPLACES the old GMM section)
+%% Gaussian Mixture Model (K = 2 or 3, plus tail-density rule)
 close all
 rng('default')
 
-% ---------- Settings: shared by fitting, figures AND final table ----------
 P = struct();
-P.minMu2_uV       = 30;     % absolute floor for mu2 -- band dependent!
+P.minMu2_uV       = 10^1.2;     % same floor for low and high gamma
 P.minMu2_log      = log10(P.minMu2_uV);
+P.seedMu1         = 0.3;%0.1; %Change b/w low and high gamma
+P.seedSD1         = 0.3;%0.35; %Change b/w low and high gamma
 P.minWeight2      = 0.01;
 P.minCount2       = 50;
-P.minSeparation   = 2;      % mu2 > mu1 + minSeparation*SD1
-P.minDeltaBIC     = 10;     % BIC1 - BIC2 must exceed this
-P.requireBoundary = true;   % require posterior crossing between mu1 and mu2
-P.nReplicates     = 10;     % k-means++ restarts for the automatic K=2 fit
-P.showRejectedMixture = false; % true: draw rejected K=2 mixture as thin grey line
-P.clearOldFigures = false;  % true: delete old "GMM *.png" before saving
-options = statset('MaxIter',1000,'TolFun',1e-8);
+P.minSeparation   = 2;      % mu2 > muNoise + minSeparation*SDnoise
+P.minDeltaBIC     = 10;
+P.requireBoundary = true;
+P.fitMaxN         = 30000;
+P.nReplicates     = 5;     % lower to 5 if K=3 makes the run too slow
+P.maxK            = 3;      % 2 noise Gaussians + 1 signal Gaussian
+P.tailMinDensity  = 0.10;   % "meaningful" pdf above the floor
+P.tailMinFraction = 0.50;   % "most of the region"
+P.tailMinFractionLow = 0.35;   % weaker bin rule, allowed only...
+P.tailMinMass        = 0.03;   % ...if >= 3% of samples are above the floor
+P.gmmMinTailFrac = 0.20;   % any fitted pass needs >= 20% dense tail bins
+P.tailEndDensity  = 0.01;   % tail region ends at last bin with pdf >= this
+P.minTailBins     = 3;
+P.tailRequireSeparation = false;
+P.requireTailForK3      = true;
+P.allowEmpiricalTail    = true;
+P.clearOldFigures = true;   % logic changed, so clear stale PNGs
+options = statset('MaxIter',500,'TolFun',1e-6);
 
 if P.clearOldFigures
     delete(fullfile(figOutDir,"GMM *.png"));
@@ -429,27 +441,55 @@ end
 ampRange = globalAmpRange;
 binEdges = logspace(log10(ampRange(1)),log10(ampRange(2)),101);
 edgesLog = log10(binEdges);
+% ===== Shared y-axis for all probability density figures =====
+P.pdfYLimManual = [0 2];     % e.g. [0 2] to force a fixed range; [] = automatic
+P.pdfTickStep   = 0.2;     % e.g. 0.2 to force a tick step; [] = automatic
 
-% ---------- Preallocate: every row gets every column ----------
+if isempty(P.pdfYLimManual)
+    pdfMax = 0;
+    for r = processedRows(:)'
+        xr = log10(LFPTable.LFP{r}(:));
+        xr = xr(isfinite(xr));
+        if isempty(xr), continue; end
+        pdfMax = max(pdfMax, max(histcounts(xr,edgesLog,'Normalization','pdf')));
+    end
+    P.pdfYLim = [0, 1.1*pdfMax];
+else
+    P.pdfYLim = P.pdfYLimManual;
+end
+
+if isempty(P.pdfTickStep)
+    % about 6-10 ticks with a step of 1, 2 or 5 x 10^n
+    rawStep = P.pdfYLim(2)/8;
+    mag  = 10^floor(log10(rawStep));
+    cand = [1 2 5 10]*mag;
+    P.pdfTickStep = cand(find(cand >= rawStep,1));
+end
+P.pdfYLim(2) = ceil(P.pdfYLim(2)/P.pdfTickStep)*P.pdfTickStep;
+P.pdfYTicks  = 0:P.pdfTickStep:P.pdfYLim(2);
+fprintf('Shared PDF y-axis: [0 %.3g], tick step %.3g\n',P.pdfYLim(2),P.pdfTickStep);
+
 gofTable = LFPTable(:,1:6);
 nRows = height(gofTable);
 
 numVars = ["nSamples","maxAmplitude_uV","muK1","sdK1","BIC1", ...
-    "NegativeLogLikelihood","BIC2","deltaBIC", ...
+    "NegativeLogLikelihood","BIC2","deltaBIC","nComponents", ...
     "mu1","mu2","sigma1","sigma2","std1","std2","weights1","weights2", ...
     "ampUnweighted1","ampUnweighted2","ampWeighted1","ampWeighted2", ...
     "boundary","sepInSD1","ashmanD","n2Est", ...
+    "tailFracDense","tailEnd","nAboveFloor", ...
     "muNoise","sdNoise","wNoise", ...
-    "integration_log10","integration","percentIntegrated","nMu1","nMu2", ...
-    "ttest_h","ttest_p","ttest_negLog10P"];
+    "integrationCut","integration_log10","integration","percentIntegrated", ...
+    "nMu1","nMu2","ttest_h","ttest_p","ttest_negLog10P"];
 for vn = numVars, gofTable.(char(vn)) = nan(nRows,1); end
 
 logVars = ["thresholdPass","hasBoundary","bicPass","wPass","sepPass", ...
-    "mu2Valid","ttestPerformed"];
+    "tailPass","gmmValid","tailValid","mu2Valid","plotMu2","ttestPerformed"];
 for vn = logVars, gofTable.(char(vn)) = false(nRows,1); end
 
 gofTable.fitStatus      = repmat("not_processed",nRows,1);
 gofTable.fitSource      = repmat("",nRows,1);
+gofTable.validBy        = repmat("none",nRows,1);
 gofTable.failedCriteria = repmat("",nRows,1);
 gofTable.minMu2_log     = repmat(P.minMu2_log,nRows,1);
 gofTable.gmm    = cell(nRows,1);
@@ -474,103 +514,106 @@ for i = 1:numel(processedRows)
 
     regValue = max(1e-10,1e-6*var(myData,1));
 
-    % ---- K = 1: always fitted. This IS the noise model when mu2 is rejected.
+    % K = 1: reference model and noise-only description
+    xFit = myData;
+    if N > P.fitMaxN
+        xFit = myData(round(linspace(1,N,P.fitMaxN)));   % every ~10th sample
+    end
     gmm1 = fitgmdist(myData,1,'Options',options,'RegularizationValue',regValue);
-    muK1 = gmm1.mu;
-    sdK1 = sqrt(gmm1.Sigma);
-    gofTable.muK1(r) = muK1;
-    gofTable.sdK1(r) = sdK1;
-    gofTable.BIC1(r) = gmm1.BIC;
+    muK1 = gmm1.mu;  sdK1 = sqrt(gmm1.Sigma);
+    gofTable.muK1(r) = muK1; gofTable.sdK1(r) = sdK1; gofTable.BIC1(r) = gmm1.BIC;
 
-    % ---- K = 2: targeted start (if possible) + automatic restarts; best NLL wins
-    [gmm,src] = fitBestTwoComponent(myData,P,options,regValue);
+    % Tail-density test on the same bins drawn in the figure
+    T = tailDensityCheck(myData,edgesLog,P);
+    gofTable.tailPass(r)      = T.pass;
+    gofTable.tailFracDense(r) = T.fracDense;
+    gofTable.tailEnd(r)       = T.tailEnd;
+    gofTable.nAboveFloor(r)   = T.nAbove;
 
-    mu = [NaN;NaN]; vr = [NaN;NaN]; w = [NaN;NaN]; sd = [NaN;NaN]; bnd = NaN;
+    % K = 2..maxK candidates (+ empirical fallback); one is selected
+    [M,C] = selectSignalModel(myData,gmm1.BIC,T,P,options,regValue);
 
-    if isempty(gmm)
-        gofTable.fitStatus(r) = "k2_fit_failed";
-        C = evaluateMu2Criteria(mu,sd,w,bnd,gmm1.BIC,NaN,N,P);
-        C.failedText = "K=2 fit failed";
+    if isempty(M)
+        gofTable.fitStatus(r) = "fit_failed";
+        gofTable.failedCriteria(r) = "all K>=2 fits failed";
+        gofTable.muNoise(r) = muK1; gofTable.sdNoise(r) = sdK1; gofTable.wNoise(r) = 1;
+        [fig,drew] = plotGmmDiagnostic(myData,edgesLog,name,[],[],muK1,sdK1,T,P);
     else
-        gofTable.fitStatus(r) = "fitted";
-        gofTable.fitSource(r) = src;
-        gofTable.gmm{r} = gmm;
+        gofTable.fitStatus(r)   = "fitted";
+        gofTable.fitSource(r)   = M.src;
+        gofTable.nComponents(r) = M.K;
+        gofTable.gmm{r}         = M.gmm;
+        gofTable.NegativeLogLikelihood(r) = M.nll;
+        gofTable.BIC2(r)     = M.bic;              % BIC of the selected model
+        gofTable.deltaBIC(r) = gmm1.BIC - M.bic;
 
-        % Sort: component 1 = low mean, component 2 = high mean
-        [mu,idx] = sort(gmm.mu(:),'ascend');
-        vAll = squeeze(gmm.Sigma); vAll = vAll(:);
-        wAll = gmm.ComponentProportion(:);
-        vr = vAll(idx); w = wAll(idx); sd = sqrt(vr);
+        % Statistics are stored whether the row passes or fails
+        gofTable.mu1(r) = M.muN;   gofTable.std1(r) = M.sdN;
+        gofTable.sigma1(r) = M.sdN^2; gofTable.weights1(r) = M.wN;
+        gofTable.mu2(r) = M.mu2;   gofTable.std2(r) = M.sd2;
+        gofTable.sigma2(r) = M.sd2^2; gofTable.weights2(r) = M.w2;
+        gofTable.ampUnweighted1(r) = 1/sqrt(2*pi*M.sdN^2);
+        gofTable.ampUnweighted2(r) = 1/sqrt(2*pi*M.sd2^2);
+        gofTable.ampWeighted1(r)   = M.wN*gofTable.ampUnweighted1(r);
+        gofTable.ampWeighted2(r)   = M.w2*gofTable.ampUnweighted2(r);
+        gofTable.boundary(r) = M.bnd;
+        gofTable.sepInSD1(r) = (M.mu2-M.muN)/M.sdN;
+        gofTable.ashmanD(r)  = sqrt(2)*abs(M.mu2-M.muN)/sqrt(M.sdN^2+M.sd2^2);
+        gofTable.n2Est(r)    = M.w2*N;
+        gofTable.nMu1(r) = sum(abs(myData-M.muN) < 2*M.sdN);
+        gofTable.nMu2(r) = sum(abs(myData-M.mu2) < 2*M.sd2);
 
-        bnd = findBetweenMeanBoundary(mu,vr,w,min(myData),max(myData));
-        C = evaluateMu2Criteria(mu,sd,w,bnd,gmm1.BIC,gmm.BIC,N,P);
-
-        % ---- Store ALL statistics regardless of pass/fail ----
-        gofTable.NegativeLogLikelihood(r) = gmm.NegativeLogLikelihood;
-        gofTable.BIC2(r)     = gmm.BIC;
-        gofTable.deltaBIC(r) = gmm1.BIC - gmm.BIC;
-        gofTable.mu1(r) = mu(1);     gofTable.mu2(r) = mu(2);
-        gofTable.sigma1(r) = vr(1);  gofTable.sigma2(r) = vr(2);   % variances
-        gofTable.std1(r) = sd(1);    gofTable.std2(r) = sd(2);
-        gofTable.weights1(r) = w(1); gofTable.weights2(r) = w(2);
-        ampU = 1./sqrt(2*pi*vr);
-        gofTable.ampUnweighted1(r) = ampU(1);
-        gofTable.ampUnweighted2(r) = ampU(2);
-        gofTable.ampWeighted1(r)   = w(1)*ampU(1);
-        gofTable.ampWeighted2(r)   = w(2)*ampU(2);
-        gofTable.boundary(r) = bnd;
-        gofTable.sepInSD1(r) = (mu(2)-mu(1))/sd(1);
-        gofTable.ashmanD(r)  = sqrt(2)*abs(mu(2)-mu(1))/sqrt(vr(1)+vr(2));
-        gofTable.n2Est(r)    = w(2)*N;
-        gofTable.nMu1(r) = sum(abs(myData-mu(1)) < 2*sd(1));
-        gofTable.nMu2(r) = sum(abs(myData-mu(2)) < 2*sd(2));
-
-        if isfinite(bnd)
-            above = myData > bnd;
+        % Integration cut: model boundary, or the floor if passed by the tail rule
+        cut = M.bnd;
+        if ~isfinite(cut) && C.valid, cut = P.minMu2_log; end
+        gofTable.integrationCut(r) = cut;
+        if isfinite(cut)
+            above = myData > cut;
             gofTable.integration_log10(r) = sum(myData(above));
             gofTable.integration(r)       = sum(10.^myData(above));
             gofTable.percentIntegrated(r) = 100*mean(above);
-
-            % Descriptive only (groups are defined by the fitted boundary)
             if sum(above) > 1 && sum(~above) > 1
                 [h,p] = ttest2(myData(~above),myData(above),'Vartype','unequal');
-                gofTable.ttest_h(r) = h;
-                gofTable.ttest_p(r) = p;
+                gofTable.ttest_h(r) = h; gofTable.ttest_p(r) = p;
                 gofTable.ttestPerformed(r) = true;
-                if p > 0
-                    gofTable.ttest_negLog10P(r) = -log10(p);
-                else
-                    gofTable.ttest_negLog10P(r) = Inf;
-                end
+                if p > 0, gofTable.ttest_negLog10P(r) = -log10(p);
+                else,     gofTable.ttest_negLog10P(r) = Inf; end
             end
         end
+
+        % Single pass/fail decision
+        gofTable.thresholdPass(r) = C.threshold;
+        gofTable.hasBoundary(r)   = C.boundary;
+        gofTable.bicPass(r)       = C.bic;
+        gofTable.wPass(r)         = C.weight;
+        gofTable.sepPass(r)       = C.separation;
+        gofTable.gmmValid(r)      = C.gmmValid;
+        gofTable.tailValid(r)     = C.tailValid;
+        gofTable.mu2Valid(r)      = C.valid;
+        gofTable.validBy(r)       = C.validBy;
+        gofTable.failedCriteria(r)= C.failedText;
+
+        if C.valid
+            gofTable.muNoise(r) = M.muN; gofTable.sdNoise(r) = M.sdN; gofTable.wNoise(r) = M.wN;
+        else
+            gofTable.muNoise(r) = muK1;  gofTable.sdNoise(r) = sdK1;  gofTable.wNoise(r) = 1;
+        end
+        [fig,drew] = plotGmmDiagnostic(myData,edgesLog,name,M,C,muK1,sdK1,T,P);
     end
 
-    % ---- Single source of truth for pass/fail ----
-    gofTable.thresholdPass(r) = C.threshold;
-    gofTable.hasBoundary(r)   = C.boundary;
-    gofTable.bicPass(r)       = C.bic;
-    gofTable.wPass(r)         = C.weight;
-    gofTable.sepPass(r)       = C.separation;
-    gofTable.mu2Valid(r)      = C.valid;
-    gofTable.failedCriteria(r)= C.failedText;
-
-    % Noise estimate used downstream: K=2 mu1 if bimodal, otherwise the K=1 fit
-    if C.valid
-        gofTable.muNoise(r) = mu(1); gofTable.sdNoise(r) = sd(1); gofTable.wNoise(r) = w(1);
-    else
-        gofTable.muNoise(r) = muK1;  gofTable.sdNoise(r) = sdK1;  gofTable.wNoise(r) = 1;
-    end
-
-    fig = plotGmmDiagnostic(myData,edgesLog,name,mu,sd,w,bnd,C,muK1,sdK1,P);
+    gofTable.plotMu2(r) = drew;   % did the figure actually show mu2?
     saveas(fig,fullfile(figOutDir,"GMM muSort "+name+".png"));
     close(fig);
 
-    if C.valid, status = "PASS"; else, status = "FAIL (" + C.failedText + ")"; end
+    if gofTable.mu2Valid(r)
+        status = "PASS (" + gofTable.validBy(r) + ")";
+    else
+        status = "FAIL (" + gofTable.failedCriteria(r) + ")";
+    end
     fprintf('%d/%d  %s : %s\n',i,numel(processedRows),char(name),char(status));
 end
 
-% ---------- Export (all rows, all statistics) ----------
+% Export (all rows, all statistics)
 xlsxTable = removevars(gofTable,{'gmm','myData'});
 xlsxTable.ttest_p_display = repmat("not tested",height(xlsxTable),1);
 for k = 1:height(xlsxTable)
@@ -583,7 +626,6 @@ for k = 1:height(xlsxTable)
     end
 end
 writetable(xlsxTable,fullfile(figOutDir,"byAxonGMMFits_muSort_final.xlsx"));
-
 %% Single axon Dunnett testing and removal for Mu2
 % OLD ANALYSIS DISABLED:
 % The Dunnett procedure gives each individual mu2 group only one
@@ -787,6 +829,21 @@ fprintf('  dBIC > %g            : %d\n',P.minDeltaBIC,sum(gofTable.bicPass));
 fprintf('  Weight/count pass    : %d\n',sum(gofTable.wPass));
 fprintf('  Separation pass      : %d\n',sum(gofTable.sepPass));
 fprintf('  ALL criteria         : %d\n',sum(mu2Valid));
+fprintf('  Tail density pass    : %d\n',sum(gofTable.tailPass));
+fprintf('  Valid via GMM        : %d\n',sum(gofTable.gmmValid));
+fprintf('  Valid via tail only  : %d\n',sum(gofTable.tailValid & ~gofTable.gmmValid));
+
+mismatch = gofTable.plotMu2 ~= gofTable.mu2Valid;
+fprintf('  Figure/table mismatches: %d\n',sum(mismatch));
+if any(mismatch)
+    warning('Figures and mu2Valid disagree for %d rows.',sum(mismatch));
+end
+
+% Near misses worth looking at by eye
+nearMiss = hasLFP & ~gofTable.mu2Valid & gofTable.tailFracDense >= 0.3;
+disp(gofTable(nearMiss,["Subregion","fi","Electrode","tailFracDense", ...
+    "mu2","nComponents","failedCriteria"]))
+
 for i = 1:length(all_reg)
     sel = gofTable.Subregion==all_reg(i) & hasLFP;
     fprintf('  %-10s %d/%d valid\n',all_reg(i),sum(sel & mu2Valid),sum(sel));
@@ -918,17 +975,7 @@ for i=1:length(all_reg)
     mu1Avg      = mean(myMu1,'omitnan');
     mu1Variance = var(myMu1,'omitnan');
     meanPrior1  = max(gofTable.wNoise(validMu1Rows),[],'omitnan');
-
-    if isempty(myMu1)
-        warning('%s has no successfully fitted mu1 values.',all_reg(i));
-        close(gcf)
-        continue
-    end
-
-    mu1Avg = mean(myMu1,'omitnan');
-    mu1Variance = var(myMu1,'omitnan');
-    meanPrior1 = max(gofTable.weights1(validMu1Rows),[],'omitnan');
-
+    
     if isfinite(mu1Variance) && mu1Variance > 0 && isfinite(meanPrior1)
         plot(x_grid, ...
             gauss(x_grid,mu1Avg,mu1Variance).*meanPrior1, ...
@@ -971,6 +1018,11 @@ for i=1:length(all_reg)
     title(all_reg(i)+"  ("+sum(mu2Valid(regRows))+"/"+numel(regRows)+" valid mu2)")
     xlabel('Log_{10} \muV');
     ylabel('Probability Density');
+    if exist('P','var') && isfield(P,'pdfYLim')
+        applyPdfAxis(ax,P);
+    else
+        ylim([0 2]); yticks(0:0.2:2);   % fallback if the GMM section wasn't run
+    end
     axis square
     box on
     set(ax,"FontSize",16)
@@ -1121,6 +1173,7 @@ ylim([yl(1), yl(2) + 0.12*range(yl)])
 
 hold off
 
+%Change b/w low and high gamma
 title("Low Gamma Source Amplitudes Above Noise")
 %title("High Gamma Source Amplitudes Above Noise")
 subtitle("Numbers above bars indicate n (fitted electrode–axon pairs)")
@@ -1138,112 +1191,234 @@ ax.TickLength=[0.05,0.025];
 saveas(gcf, fullfile(figOutDir, "Mu1Mu2_BarChart.png"))
 
 %% ===================== Local functions =====================
-function [best,src] = fitBestTwoComponent(x,P,options,regValue)
-best = []; src = "";
-cands = {}; names = strings(0);
+function T = tailDensityCheck(x,edgesLog,P)
+nAbove = sum(x > P.minMu2_log);
+T = struct('pass',false,'fracDense',0,'tailEnd',NaN, ...
+    'nAbove',nAbove,'nTailBins',0,'mass',nAbove/numel(x));
+pdfVals = histcounts(x,edgesLog,'Normalization','pdf');
+ctr = (edgesLog(1:end-1)+edgesLog(2:end))/2;
+inTail = ctr > P.minMu2_log;
+occupied = inTail & pdfVals >= P.tailEndDensity;
+if ~any(occupied), return; end
+T.tailEnd = max(ctr(occupied));
+region = inTail & ctr <= T.tailEnd;
+T.nTailBins = sum(region);
+T.fracDense = sum(region & pdfVals >= P.tailMinDensity)/T.nTailBins;
+denseEnough = T.fracDense >= P.tailMinFraction || ...
+    (T.fracDense >= P.tailMinFractionLow && T.mass >= P.tailMinMass);
+T.pass = T.nTailBins >= P.minTailBins && denseEnough && T.nAbove >= P.minCount2;
+end
+
+function [best,Cbest] = selectSignalModel(x,bic1,T,P,options,regValue)
+best = []; Cbest = [];
+models = fitCandidates(x,P,options,regValue,T);
+if P.allowEmpiricalTail && T.pass
+    Me = empiricalTailModel(x,P);
+    if ~isempty(Me), models{end+1} = Me; end
+end
+if isempty(models), return; end
+
+N = numel(x); nM = numel(models);
+Cs = cell(nM,1); valid = false(nM,1); isEmp = false(nM,1);
+K = zeros(nM,1); bic = inf(nM,1);
+for k = 1:nM
+    Cs{k}    = evaluateMu2Criteria(models{k},bic1,T,N,P);
+    valid(k) = Cs{k}.valid;
+    isEmp(k) = models{k}.src == "empirical_tail";
+    K(k)     = models{k}.K;
+    if isfinite(models{k}.bic), bic(k) = models{k}.bic; end
+end
+% 1) valid fitted model (lowest BIC)  2) empirical fallback  3) best K=2 for reporting
+pick = find(valid & ~isEmp);
+if isempty(pick), pick = find(valid); end
+if isempty(pick), pick = find(K == 2 & ~isEmp); end
+if isempty(pick), pick = 1:nM; end
+[~,j] = min(bic(pick));
+best = models{pick(j)}; Cbest = Cs{pick(j)};
+end
+
+function models = fitCandidates(x,P,options,regValue,T)
+models = {};
 lowD  = x(x <= P.minMu2_log);
 highD = x(x >  P.minMu2_log);
-
-% Targeted start only when both sides of the threshold have enough data
-if numel(highD) >= P.minCount2 && numel(lowD) >= P.minCount2
-    s = struct();
-    s.mu = [median(lowD); median(highD)];
-    v1 = max(var(lowD,1),1e-4);
-    v2 = max(var(highD,1),(1.5^2)*v1);
-    s.Sigma = reshape([v1 v2],1,1,2);
-    w2 = min(max(mean(x > P.minMu2_log),0.05),0.40);
-    s.ComponentProportion = [1-w2, w2];
+hasTail = numel(highD) >= P.minCount2 && numel(lowD) >= P.minCount2;
+for K = 2:P.maxK
+    if K >= 3 && P.requireTailForK3 && ~T.pass
+        continue; 
+    end
     try
-        cands{end+1} = fitgmdist(x,2,'Start',s,'Options',options, ...
+        g = fitgmdist(x,K,'Replicates',P.nReplicates,'Options',options, ...
             'RegularizationValue',regValue);
-        names(end+1) = "targeted";
+        models{end+1} = summarizeModel(g,"K"+K+" kmeans++",x);
     catch
     end
+    if hasTail && K <= 3
+        try
+            s = targetedStart(lowD,highD,numel(x),K,P);
+            g = fitgmdist(x,K,'Start',s,'Options',options, ...
+                'RegularizationValue',regValue);
+            models{end+1} = summarizeModel(g,"K"+K+" targeted",x);
+        catch
+        end
+    end
+end
 end
 
-% Automatic k-means++ restarts (always)
-try
-    cands{end+1} = fitgmdist(x,2,'Replicates',P.nReplicates, ...
-        'Options',options,'RegularizationValue',regValue);
-    names(end+1) = "kmeans++";
-catch
+function s = targetedStart(lowD,highD,N,K,P)
+w2 = min(max(numel(highD)/N,0.01),0.40);
+vN = P.seedSD1^2;                 % seeded noise variance (SD = 0.3 log10 units)
+vH = max(var(highD,1),1e-4);      % signal variance from data above the floor
+if K == 2
+    mu = [P.seedMu1; median(highD)];
+    v  = [vN; vH];
+    w  = [1-w2, w2];
+else   % K = 3: noise core + noise right-skew + signal on the tail
+    mu = [P.seedMu1; (P.seedMu1+P.minMu2_log)/2; median(highD)];
+    v  = [vN; vN; vH];
+    w  = [0.6*(1-w2), 0.4*(1-w2), w2];
+end
+s.mu = mu; s.Sigma = reshape(v,1,1,K); s.ComponentProportion = w;
 end
 
-if isempty(cands), return; end
-nll = cellfun(@(g) g.NegativeLogLikelihood,cands);
-[~,k] = min(nll);
-best = cands{k}; src = names(k);
+function M = summarizeModel(g,src,x)
+[mu,idx] = sort(g.mu(:),'ascend');
+v = squeeze(g.Sigma); v = v(:); v = v(idx);
+w = g.ComponentProportion(:); w = w(idx);
+M = packModel(mu,v,w,numel(mu),src,g.BIC,g.NegativeLogLikelihood,x);
+M.gmm = g;
 end
 
-function bnd = findBetweenMeanBoundary(mu,vr,w,xMin,xMax)
+function M = empiricalTailModel(x,P)
+M = [];
+lowD  = x(x <= P.minMu2_log);
+highD = x(x >  P.minMu2_log);
+if numel(highD) < P.minCount2 || numel(lowD) < P.minCount2, return; end
+w2 = numel(highD)/numel(x);
+M = packModel([mean(lowD); mean(highD)], [var(lowD,1); var(highD,1)], ...
+    [1-w2; w2], 2, "empirical_tail", NaN, NaN, x);
+end
+
+function M = packModel(mu,v,w,sigIdx,src,bic,nll,x)
+M.mu = mu; M.vr = v; M.w = w; M.K = numel(mu);
+M.src = string(src); M.bic = bic; M.nll = nll; M.gmm = [];
+M.sigIdx = sigIdx;
+M.noiseIdx = setdiff(1:numel(mu),sigIdx);
+n = M.noiseIdx;
+M.wN  = sum(w(n));
+M.muN = sum(w(n).*mu(n))/M.wN;
+M.sdN = sqrt(max(sum(w(n).*(v(n)+mu(n).^2))/M.wN - M.muN^2, eps));
+M.mu2 = mu(sigIdx); M.sd2 = sqrt(v(sigIdx)); M.w2 = w(sigIdx);
+M.bnd = findNoiseSignalBoundary(M,min(x),max(x));
+end
+
+function d = noiseDensity(M,xg)
+d = zeros(size(xg));
+for j = M.noiseIdx(:)'
+    d = d + M.w(j)*normpdf(xg,M.mu(j),sqrt(M.vr(j)));
+end
+end
+
+function bnd = findNoiseSignalBoundary(M,xMin,xMax)
 bnd = NaN;
-if any(~isfinite([mu(:);vr(:);w(:)])), return; end
-x = linspace(min(xMin,mu(1)),max(xMax,mu(2)),20000)';
-d = w(1)*normpdf(x,mu(1),sqrt(vr(1))) - w(2)*normpdf(x,mu(2),sqrt(vr(2)));
+if ~(isfinite(M.muN) && isfinite(M.mu2)) || M.mu2 <= M.muN, return; end
+% Signal must dominate at its own mean, otherwise there is no real boundary
+if noiseDensity(M,M.mu2) >= M.w2*normpdf(M.mu2,M.mu2,M.sd2), return; end
+xg = linspace(min(xMin,M.muN),max(xMax,M.mu2),20000)';
+d = noiseDensity(M,xg) - M.w2*normpdf(xg,M.mu2,M.sd2);
 k = find(d(1:end-1).*d(2:end) <= 0);
 if isempty(k), return; end
-xc = x(k) - d(k).*(x(k+1)-x(k))./(d(k+1)-d(k));
-bad = ~isfinite(xc); xc(bad) = x(k(bad));
-xc = xc(xc > mu(1) & xc < mu(2));
-if isempty(xc), return; end
-[~,j] = min(abs(xc-mean(mu)));
-bnd = xc(j);
+xc = xg(k) - d(k).*(xg(k+1)-xg(k))./(d(k+1)-d(k));
+bad = ~isfinite(xc); xc(bad) = xg(k(bad));
+xc = xc(xc > M.muN & xc < M.mu2);
+if ~isempty(xc), bnd = max(xc); end   % where signal takes over below mu2
 end
 
-function C = evaluateMu2Criteria(mu,sd,w,bnd,bic1,bic2,N,P)
-C.threshold  = isfinite(mu(2)) && mu(2) > P.minMu2_log;
-C.boundary   = isfinite(bnd) && bnd > mu(1) && bnd < mu(2);
-C.bic        = isfinite(bic1) && isfinite(bic2) && (bic1-bic2) > P.minDeltaBIC;
-C.weight     = isfinite(w(2)) && w(2) >= P.minWeight2 && w(2)*N >= P.minCount2;
-C.separation = isfinite(sd(1)) && sd(1) > 0 && mu(2) > mu(1) + P.minSeparation*sd(1);
-boundaryOK   = C.boundary || ~P.requireBoundary;
-C.valid = C.threshold && boundaryOK && C.bic && C.weight && C.separation;
+function C = evaluateMu2Criteria(M,bic1,T,N,P)
+C.threshold  = isfinite(M.mu2) && M.mu2 > P.minMu2_log;
+C.boundary   = isfinite(M.bnd);
+C.bic        = isfinite(bic1) && isfinite(M.bic) && (bic1-M.bic) > P.minDeltaBIC;
+C.weight     = isfinite(M.w2) && M.w2 >= P.minWeight2 && M.w2*N >= P.minCount2;
+C.separation = isfinite(M.sdN) && M.sdN > 0 && M.mu2 > M.muN + P.minSeparation*M.sdN;
+C.tail       = T.pass;
+
+k3OK = M.K < 3 || ~P.requireTailForK3 || C.tail;
+gmmTailOK = T.fracDense >= P.gmmMinTailFrac;
+C.gmmValid = M.src ~= "empirical_tail" && C.threshold && ...
+    (C.boundary || ~P.requireBoundary) && C.bic && C.weight && ...
+    C.separation && k3OK && gmmTailOK;
+C.tailValid = C.tail && C.threshold && C.weight && ...
+    (C.separation || ~P.tailRequireSeparation);
+C.valid = C.gmmValid || C.tailValid;
+
+if C.gmmValid && C.tailValid, C.validBy = "GMM + tail density";
+elseif C.gmmValid,            C.validBy = "GMM criteria";
+elseif C.tailValid,           C.validBy = "tail density";
+else,                         C.validBy = "none";
+end
 
 f = strings(0,1);
-if ~C.threshold,             f(end+1) = "mu2 below " + P.minMu2_uV + " uV"; end
-if ~C.boundary && P.requireBoundary, f(end+1) = "no boundary"; end
-if ~C.bic,                   f(end+1) = "BIC"; end
-if ~C.weight,                f(end+1) = "weight/count"; end
-if ~C.separation,            f(end+1) = "separation"; end
+if ~C.valid
+    if ~C.threshold, f(end+1) = "mu2 below " + P.minMu2_uV + " uV"; end
+    if ~C.boundary && P.requireBoundary, f(end+1) = "no boundary"; end
+    if ~C.bic,        f(end+1) = "BIC"; end
+    if ~C.weight,     f(end+1) = "weight/count"; end
+    if ~C.separation, f(end+1) = "separation"; end
+    if ~C.tail,       f(end+1) = "tail density"; end
+    if ~k3OK,         f(end+1) = "K=3 without tail"; end
+    if ~gmmTailOK, f(end+1) = "weak tail (GMM)"; end
+end
 if isempty(f), C.failedText = "none"; else, C.failedText = strjoin(f,", "); end
 end
 
-function fig = plotGmmDiagnostic(x,edgesLog,name,mu,sd,w,bnd,C,muK1,sdK1,P)
-fig = figure('Visible','off','Color','w');
-hold on
+function [fig,drewMu2] = plotGmmDiagnostic(x,edgesLog,name,M,C,muK1,sdK1,T,P)
+fig = figure('Visible','off','Color','w'); hold on
 histogram(x,edgesLog,'Normalization','pdf', ...
     'FaceColor',[0.55 0.78 1.00],'EdgeColor',[0.10 0.25 0.40], ...
     'FaceAlpha',0.65,'DisplayName','Observed data');
 pad = max(0.1*range(x),0.1);
 xg = linspace(min(x)-pad,max(x)+pad,2000)';
+drewMu2 = ~isempty(C) && C.valid;
 
-if C.valid
-    j1 = w(1)*normpdf(xg,mu(1),sd(1));
-    j2 = w(2)*normpdf(xg,mu(2),sd(2));
-    plot(xg,j1,'b-','LineWidth',3,'DisplayName',sprintf('\\mu_1 (noise) = %.3f',mu(1)));
-    plot(xg,j2,'r-','LineWidth',3,'DisplayName',sprintf('\\mu_2 (signal) = %.3f',mu(2)));
-    plot(xg,j1+j2,'k--','LineWidth',2,'DisplayName','2-component mixture');
-    xline(mu(1),'b:','LineWidth',2,'HandleVisibility','off');
-    xline(mu(2),'r:','LineWidth',2,'HandleVisibility','off');
-    if isfinite(bnd)
-        xline(bnd,'m-','LineWidth',3,'DisplayName',sprintf('Boundary = %.3f',bnd));
+xline(P.minMu2_log,'k:','LineWidth',1.5, ...
+    'DisplayName',sprintf('\\mu_2 floor (%g \\muV)',P.minMu2_uV));
+yline(P.tailMinDensity,':','Color',[0.4 0.4 0.4], ...
+    'DisplayName',sprintf('Tail density %.2f',P.tailMinDensity));
+
+if drewMu2
+    dN = noiseDensity(M,xg);
+    dS = M.w2*normpdf(xg,M.mu2,M.sd2);
+    plot(xg,dN,'b-','LineWidth',3,'DisplayName', ...
+        sprintf('Noise: \\mu_1 = %.3f (%d comp.)',M.muN,numel(M.noiseIdx)));
+    plot(xg,dS,'r-','LineWidth',3,'DisplayName', ...
+        sprintf('Signal: \\mu_2 = %.3f',M.mu2));
+    plot(xg,dN+dS,'k--','LineWidth',2,'DisplayName','Total model');
+    xline(M.muN,'b:','LineWidth',2,'HandleVisibility','off');
+    xline(M.mu2,'r:','LineWidth',2,'HandleVisibility','off');
+    if isfinite(M.bnd)
+        xline(M.bnd,'m-','LineWidth',3,'DisplayName',sprintf('Boundary = %.3f',M.bnd));
     end
-    ttl = sprintf('PASS | \\mu_1=%.3f, \\mu_2=%.3f, SD_1=%.3f, SD_2=%.3f, w=%.2f/%.2f', ...
-        mu(1),mu(2),sd(1),sd(2),w(1),w(2));
+    ttl = sprintf('PASS (%s; %s) | \\mu_1=%.3f, \\mu_2=%.3f (%.1f \\muV), w_2=%.3f', ...
+        char(C.validBy),char(M.src),M.muN,M.mu2,10^M.mu2,M.w2);
 else
-    if P.showRejectedMixture && all(isfinite([mu;sd;w]))
-        plot(xg,w(1)*normpdf(xg,mu(1),sd(1))+w(2)*normpdf(xg,mu(2),sd(2)), ...
-            '-','Color',[0.5 0.5 0.5],'LineWidth',1,'DisplayName','Rejected 2-comp mixture');
-    end
     plot(xg,normpdf(xg,muK1,sdK1),'b-','LineWidth',3, ...
         'DisplayName',sprintf('\\mu_1 (single Gaussian) = %.3f',muK1));
     xline(muK1,'b:','LineWidth',2,'HandleVisibility','off');
-    ttl = sprintf('FAIL | \\mu_1=%.3f, SD_1=%.3f | failed: %s', ...
-        muK1,sdK1,char(C.failedText));
+    if isempty(C), ft = "all fits failed"; else, ft = C.failedText; end
+    ttl = sprintf('FAIL | \\mu_1=%.3f, SD_1=%.3f | failed: %s',muK1,sdK1,char(ft));
 end
+tailTxt = sprintf('Tail: %.0f%% of bins above floor have pdf \\geq %.2f', ...
+    100*T.fracDense,P.tailMinDensity);
 
-title({char(name),ttl});
+title({char(name),ttl,tailTxt},'FontSize',9);
 xlim(edgesLog([1 end]))
+applyPdfAxis(gca,P);
 xlabel('Log_{10} \muV'); ylabel('Probability Density');
 legend('show','Location','best'); box on; hold off
+end
+
+function applyPdfAxis(ax,P)
+ylim(ax,P.pdfYLim);
+yticks(ax,P.pdfYTicks);
+ax.YLimMode  = 'manual';
+ax.YTickMode = 'manual';
 end
