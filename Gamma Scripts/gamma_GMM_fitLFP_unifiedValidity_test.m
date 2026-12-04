@@ -5,13 +5,13 @@ close all
 
 saveDir="C:\BrewerLabResearch\GitHub\Lassers_Spike_LFP\Gamma Scripts";
 
-parent_axons_dir="C:\BrewerLabResearch\OneDrive_1_7-16-2025\downsampled tunnels\ASR\Low_Gamma"; %Change b/w low and high gamma
+parent_axons_dir="C:\BrewerLabResearch\OneDrive_1_7-16-2025\downsampled tunnels\ASR\High_Gamma"; %Change b/w low and high gamma
 axons_dir=dir(parent_axons_dir);
 axons_folders=string({axons_dir.name});
 axons_folders=axons_folders([axons_dir.isdir]);
 axons_folders=axons_folders(3:end);
 
-figOutDir = "C:\BrewerLabResearch\Presentations&Figures\GaussFitFigsASR_LowGamma"; %Change b/w low and high gamma
+figOutDir = "C:\BrewerLabResearch\Presentations&Figures\GaussFitFigsASR_HighGamma"; %Change b/w low and high gamma
 if ~isfolder(figOutDir), mkdir(figOutDir); end
 % ==========================================================================
 
@@ -70,8 +70,27 @@ FIG = struct();
 FIG.ampXLim        = [0.1 1000];                    % uV
 FIG.ampXTicks      = [0.1 1 10 100 1000];
 FIG.ampXTickLabels = ["0.1","1","10","100","1000"];
-FIG.fontScale      = 1.5;                             % 2 = double all font sizes
+FIG.fontScale      = 2;                             % 2 = double all font sizes
+% Explicit sizes (points) for the GMM muSort and Mu1Mu2 bar-chart figures.
+% Canvas size is fixed so these sizes look the same in every PNG.
+FIG.gmm = struct('plotPx',[1100 850],'tick',40,'label',44,'title',36, ...
+                 'legend',24,'axLine',3,'plotLine',4);
+FIG.bar = struct('figPx',[2000 1100],'tick',40,'label',44,'title',44, ...
+                 'subtitle',32,'legend',28,'nLabel',32,'axLine',4);
 
+% RegionPDF and Gauss figures (these use axis square, so keep plotPx square)
+FIG.plotPx     = [850 850];   % plot box only, in pixels
+FIG.legendSize = 22;          % final legend size in points
+
+% Draw every saved figure at 60% size so it fits on the laptop screen,
+% then export at a higher DPI so each PNG keeps its full size.
+FIG.renderScale    = 0.6;    % lower to 0.55 if you still get the screen warning
+FIG.exportDPI      = round(get(groot,'ScreenPixelsPerInch')/FIG.renderScale);
+FIG.gmm            = scaleSizes(FIG.gmm,FIG.renderScale);
+FIG.bar            = scaleSizes(FIG.bar,FIG.renderScale);
+FIG.plotPx         = round(FIG.plotPx*FIG.renderScale);
+FIG.legendSize     = FIG.legendSize*FIG.renderScale;
+FIG.fontScaleSaved = FIG.fontScale*FIG.renderScale;   % for saved figures only
 %% Get hilbert amps of each axon
 
 clc
@@ -95,12 +114,12 @@ for nFF=1:height(ff_axon_tbl)
     thresh_mult=1;
 
     %define max number of samples for combining LFPs
-    nsamples_combine_thresh=(1/100)*re_fs*3; %Change b/w low and high gamma
+    nsamples_combine_thresh=(1/300)*re_fs*3; %Change b/w low and high gamma
     % nsamples_combine_thresh=[];
 
     %define min lfp length as 2x shortest gamma cycle
     minLFPCycles=2; %default 2
-    minLFPLength=(1/100)*minLFPCycles*re_fs; %Change b/w low and high gamma
+    minLFPLength=(1/300)*minLFPCycles*re_fs; %Change b/w low and high gamma
 
     [LFPEndPts,LFPAmplitude,LFPHilbert]=identify_lfps(data,re_fs,t_rec,thresh_mult,minLFPLength,minLFPCycles,nsamples_combine_thresh);
     LFPAngles=wrapTo360(angle(LFPHilbert)*(180/pi));
@@ -415,8 +434,8 @@ rng('default')
 P = struct();
 P.minMu2_uV       = 10^1.2;     % same floor for low and high gamma
 P.minMu2_log      = log10(P.minMu2_uV);
-P.seedMu1         = 0.3;%0.1; %Change b/w low and high gamma
-P.seedSD1         = 0.3;%0.35; %Change b/w low and high gamma
+P.seedMu1         = 0.1;%0.3; %Change b/w low and high gamma
+P.seedSD1         = 0.35;%0.3; %Change b/w low and high gamma
 P.minWeight2      = 0.01;
 P.minCount2       = 50;
 P.minSeparation   = 2;      % mu2 > muNoise + minSeparation*SDnoise
@@ -607,7 +626,7 @@ for i = 1:numel(processedRows)
     end
 
     gofTable.plotMu2(r) = drew;   % did the figure actually show mu2?
-    saveas(fig,fullfile(figOutDir,"GMM muSort "+name+".png"));
+    saveFig(fig,fullfile(figOutDir,"GMM muSort "+name+".png"),FIG);           % GMM loop
     close(fig);
 
     if gofTable.mu2Valid(r)
@@ -914,141 +933,75 @@ for i = 1:length(all_reg)
         sum(sel));
 end
 % Anova variables
-x=[];
-g=[];
-xmu2=[];
-gmu2=[];
+% Anova variables
+x=[]; g=[]; xmu2=[]; gmu2=[];
 
-for i=1:length(all_reg)
-    figure
-    hold on
+% How the regional mu1/mu2 curves are built:
+%   "between" = original: mean of electrode mus, SD ACROSS electrodes, max weight
+%   "pooled"  = mean of electrode mus, SD = sqrt(mean within-electrode var + between var), mean weight
+P.regionCurveMode = "between";
+xgLog = linspace(log10(FIG.ampXLim(1))-0.5, log10(FIG.ampXLim(2))+0.5, 2000)';
+RG = struct('region',{},'G1',{},'G2',{},'rows1',{},'rows2',{});   % reused by the Gaussian-figure section
+
+for i = 1:length(all_reg)
     regRows = find(LFPTable.Subregion == all_reg(i) & hasLFP);
     if isempty(regRows)
-        warning('%s has no usable LFP data; skipping.',all_reg(i));
-        continue
-    end
-    axonNames=string();
-    noiseFitMat=[];
-    goodMu2=[];
-    weight2=[];
-    % [maxAmp,maxAmpIdx]=cellfun(@max,LFPTable.LFP(regRows));
-    % [~,maxAmpAxonIdx]=max(maxAmp);
-    % Obtain one scalar maximum per electrode.
-    maxAmp = nan(numel(regRows),1);
-
-    for k = 1:numel(regRows)
-        thisLFP = LFPTable.LFP{regRows(k)};
-        thisLFP = thisLFP(isfinite(thisLFP));
-
-        if ~isempty(thisLFP)
-            maxAmp(k) = max(thisLFP(:));
-        end
+        warning('%s has no usable LFP data; skipping.',all_reg(i)); continue
     end
 
-    if any(isfinite(maxAmp))
-        [~,maxAmpAxonIdx] = max(maxAmp,[],'omitnan');
+    rows1 = regRows(isfinite(gofTable.muNoise(regRows)));
+    rows2 = regRows(mu2Valid(regRows) & isfinite(gofTable.mu2(regRows)));
+    G1 = regionGaussian(gofTable.muNoise(rows1),gofTable.sdNoise(rows1),gofTable.wNoise(rows1),P.regionCurveMode);
+    G2 = regionGaussian(gofTable.mu2(rows2),gofTable.std2(rows2),gofTable.weights2(rows2),P.regionCurveMode);
+    RG(i).region = all_reg(i); RG(i).G1 = G1; RG(i).G2 = G2;
+    RG(i).rows1  = rows1;      RG(i).rows2 = rows2;
+    if G1.n == 0
+        warning('%s has no noise estimates; skipping.',all_reg(i)); continue
+    end
+
+    % Electrode with the largest amplitude (histogram drawn behind the curves)
+    maxAmp = cellfun(@(v) max([v(isfinite(v)); -Inf]), LFPTable.LFP(regRows));
+    [~,kMax] = max(maxAmp);
+    pdfVals = histcounts(log10(LFPTable.LFP{regRows(kMax)}),log10(binEdges),'Normalization','pdf');
+
+    fig = figure('Color','w','Position',[100 100 1000 900], 'Visible','off');
+    ax = axes(fig); hold(ax,'on')
+    histogram(ax,'BinEdges',binEdges,'BinCounts',pdfVals, ...
+        'FaceColor',[0.2 0.6 1.0],'FaceAlpha',0.5, ...
+        'DisplayName',"Max-amplitude electrode (FID "+LFPTable.fi(regRows(kMax))+")");
+    plot(ax,10.^xgLog,G1.w*gpdf(xgLog,G1.mu,G1.sd),'b','LineWidth',4, ...
+        'DisplayName',sprintf('\\mu_1 = %.2f \\muV (n=%d)',10^G1.mu,G1.n));
+    if G2.n > 0
+        y2 = G2.w*gpdf(xgLog,G2.mu,G2.sd);
+        plot(ax,10.^xgLog,y2,'r','LineWidth',4, ...
+            'DisplayName',sprintf('\\mu_2 = %.1f \\muV (n=%d)',10^G2.mu,G2.n));
+        area(ax,10.^xgLog,y2,'FaceColor','r','FaceAlpha',0.25, ...
+            'EdgeColor','none','HandleVisibility','off');
     else
-        maxAmpAxonIdx = [];
+        warning("%s: no valid mu2 to plot.",all_reg(i))
     end
+    hold(ax,'off')
 
-    % single loop -- each axon counted exactly once
-    for naxons=1:length(regRows)
-        r = regRows(naxons);
+    title(ax,all_reg(i)+"  ("+G2.n+"/"+numel(regRows)+" valid \mu_2)")
+    xlabel(ax,'Amplitude (\muV)'); ylabel(ax,'Probability Density (per log_{10} \muV)');
+    axis(ax,'square'); box(ax,'on')
+    set(ax,'FontSize',16); ax.LineWidth = 4; ax.TickLength = [0.05,0.025];
+    legend(ax,'Location','northeast')
+    if isfield(P,'pdfYLim'), applyPdfAxis(ax,P); else, ylim(ax,[0 2]); yticks(ax,0:0.2:2); end
+    applyAmpAxis(ax,FIG);                  % must be the LAST x-axis command
+    scaleFigureFonts(fig,FIG.fontScaleSaved);
+    layoutPlotLegend(ax,FIG.plotPx,FIG.legendSize);
+    saveFig(fig,fullfile(figOutDir,"RegionPDF "+all_reg(i)+".png"),FIG);      % RegionPDF
+    close(fig)
 
-        if mu2Valid(r)
-            goodMu2=[goodMu2,gofTable.mu2(r)];
-            weight2=[weight2,gofTable.weights2(r)];
-        end
-
-        % Plot max amplitude axon
-        %if naxons==maxAmpAxonIdx
-        if ~isempty(maxAmpAxonIdx) && naxons == maxAmpAxonIdx
-            % histogram(log10(LFPTable.LFP{r}), log10(binEdges), 'Normalization','pdf', ...
-            %           'FaceColor',[0.2 0.6 1.0], 'FaceAlpha',0.5)
-            % density per log10 unit, drawn on raw-uV bin edges
-            pdfVals = histcounts(log10(LFPTable.LFP{r}),log10(binEdges),'Normalization','pdf');
-            histogram('BinEdges',binEdges,'BinCounts',pdfVals, ...
-                      'FaceColor',[0.2 0.6 1.0],'FaceAlpha',0.5)
-        end
-    end
-
-    % myMu1=gofTable.mu1(regRows);
-    % mu1Avg = mean(myMu1);
-    % newSD = std(gofTable.mu1(regRows));
-    % meanPrior1=max(gofTable.weights1(regRows));
-    validMu1Rows = regRows(isfinite(gofTable.muNoise(regRows)));
-    myMu1 = gofTable.muNoise(validMu1Rows);
-    if isempty(myMu1)
-        warning('%s has no noise estimates.',all_reg(i)); close(gcf); continue
-    end
-    mu1Avg      = mean(myMu1,'omitnan');
-    mu1Variance = var(myMu1,'omitnan');
-    meanPrior1  = max(gofTable.wNoise(validMu1Rows),[],'omitnan');
-    
-    if isfinite(mu1Variance) && mu1Variance > 0 && isfinite(meanPrior1)
-        plot(10.^x_grid, ...
-            gauss(x_grid,mu1Avg,mu1Variance).*meanPrior1, ...
-            "LineWidth",4,"Color","b")
-    end
-
-    if ~isempty(goodMu2) && ~isempty(weight2)
-        % mu2Avg = mean(goodMu2);
-        % newSD = std(goodMu2);
-        % if ~isfinite(newSD) || newSD == 0, newSD = eps; end   % single axon -> std = 0
-        % meanPrior2 = max(weight2);
-        % plot(x_grid,gauss(x_grid,mu2Avg,newSD).*meanPrior2,"LineWidth",4,"Color","r")
-        % area(x_grid,gauss(x_grid,mu2Avg,newSD).*meanPrior2, ...
-        %      'FaceColor','r','FaceAlpha',0.25,'EdgeColor','none')
-        mu2Avg = mean(goodMu2,'omitnan');
-        newVariance = var(goodMu2,'omitnan');
-        meanPrior2 = max(weight2,[],'omitnan');
-
-        if ~isfinite(newVariance) || newVariance <= 0
-            newVariance = eps;
-        end
-
-        mu2Curve = ...
-            gauss(x_grid,mu2Avg,newVariance).*meanPrior2;
-
-        plot(10.^x_grid,mu2Curve, ...
-            "LineWidth",4,"Color","r")
-
-        area(x_grid,mu2Curve, ...
-            'FaceColor','r', ...
-            'FaceAlpha',0.25, ...
-            'EdgeColor','none')
-    else
-        warning("%s: no valid mu2 to plot.", all_reg(i))
-    end
-    hold off
-
-    ax=gca;
-    title(all_reg(i)+"  ("+sum(mu2Valid(regRows))+"/"+numel(regRows)+" valid mu2)")
-    xlabel('Amplitude (\muV)');
-    applyAmpAxis(ax,FIG);
-    ylabel('Probability Density');
-    if exist('P','var') && isfield(P,'pdfYLim')
-        applyPdfAxis(ax,P);
-    else
-        ylim([0 2]); yticks(0:0.2:2);   % fallback if the GMM section wasn't run
-    end
-    axis square
-    box on
-    set(ax,"FontSize",16)
-    ax.LineWidth=4;
-    ax.TickLength=[0.05,0.025];
-    xlim(log10(ampRange))
-
-    scaleFigureFonts(gcf,FIG.fontScale);
-    saveas(gcf, fullfile(figOutDir, "RegionPDF " + all_reg(i) + ".png"))
-
-    x=[x;myMu1];
-    g=[g;repmat(all_reg(i)+" mu1",[length(myMu1),1])];
-    if ~isempty(goodMu2)
-        x=[x;goodMu2'];
-        g=[g;repmat(all_reg(i)+" mu2",[length(goodMu2),1])];
-        xmu2=[xmu2;goodMu2'];
-        gmu2=[gmu2;repmat(all_reg(i)+" mu2",[length(goodMu2),1])];
+    % ANOVA inputs (same as before)
+    x = [x; gofTable.muNoise(rows1)];
+    g = [g; repmat(all_reg(i)+" mu1",numel(rows1),1)];
+    if ~isempty(rows2)
+        x    = [x;    gofTable.mu2(rows2)];
+        g    = [g;    repmat(all_reg(i)+" mu2",numel(rows2),1)];
+        xmu2 = [xmu2; gofTable.mu2(rows2)];
+        gmu2 = [gmu2; repmat(all_reg(i)+" mu2",numel(rows2),1)];
     end
 end
 
@@ -1131,90 +1084,146 @@ for i = 1:length(all_reg)
     nPerGroup(i,2) = sum(sel & mu2Valid);
 end
 
-myCats=categorical(all_reg);
-myCats=reordercats(myCats,all_reg);
+myCats = reordercats(categorical(all_reg),all_reg);
+B = FIG.bar;
 
-figure
-set(gcf,'Units', 'Normalized', 'OuterPosition', [0 0 1 1])
-set(gcf, 'Toolbar', 'none', 'Menu', 'none')
-hBar=bar(myCats, means);
-hold on
+fig = figure('Color','w','Units','pixels','Position',[50 50 B.figPx], ...
+    'Visible','off','PaperPositionMode','auto');
+ax = axes(fig,'Units','normalized','Position',[0.08 0.14 0.50 0.72]);  % left part of the canvas
 
-nSeries = size(means,2);             % 2 (mu1, mu2)
-for s = 1:nSeries
+hBar = bar(ax,myCats,means);
+hold(ax,'on')
+for s = 1:size(means,2)
     xe = hBar(s).XEndPoints;
-    for gi = 1:numel(xe)
-        if isfinite(means(gi,s))
-            errorbar(xe(gi), means(gi,s), SEs(gi,s), 'k', 'linestyle','none', 'CapSize',10);
-        end
-    end
+    ok = isfinite(means(:,s));
+    errorbar(ax,xe(ok)',means(ok,s),SEs(ok,s),'k','LineStyle','none', ...
+        'LineWidth',0.6*B.axLine,'CapSize',18,'HandleVisibility','off');
 end
+hold(ax,'off')
 
-% Add sample counts above the error bars.
-yl_now = ylim;
-labelOffset = 0.03*range(yl_now);
+% Change b/w low and high gamma
+%title(ax,"Low Gamma Source Amplitudes Above Noise")
+title(ax,"High Gamma Source Amplitudes Above Noise")
+subtitle(ax,"Sample sizes are listed in the box at right")
+xlabel(ax,"Subregion")
+ylabel(ax,"Average log_{10} \muV")
+axis(ax,'square'); box(ax,'on')
+ax.TickLength = [0.02 0.01];
+legend(ax,{'\mu_1 (noise)','\mu_2 (signal)'});
+styleAxes(ax,B);
 
-for s = 1:nSeries
-    xe = hBar(s).XEndPoints;
+% Legend at the top of the right column
+lgd = ax.Legend;
+lgd.Location = 'none';
+lgd.Units = 'normalized';
+lgd.Position(1:2) = [0.62, 0.86 - lgd.Position(4)];
 
-    for gi = 1:numel(xe)
-        if isfinite(means(gi,s))
-            text(xe(gi), ...
-                means(gi,s) + SEs(gi,s) + labelOffset, ...
-                string(nPerGroup(gi,s)), ...
-                'HorizontalAlignment','center', ...
-                'VerticalAlignment','bottom', ...
-                'FontSize',12);
+% Separate text box with the n for each bar
+muC = char(956);   % the μ character
+hdr = sprintf('%-9s %8s %8s','Region',[muC '1'],[muC '2']);
+rowTxt = strings(numel(all_reg),1);
+for i = 1:numel(all_reg)
+    rowTxt(i) = sprintf('%-9s %8d %8d',all_reg(i),nPerGroup(i,1),nPerGroup(i,2));
+end
+boxTxt = ["n (electrode–axon pairs)"; ""; string(hdr); rowTxt];
+
+annotation(fig,'textbox',[0.62 0.14 0.36 0.52], ...
+    'String',cellstr(boxTxt), ...
+    'FontName','Consolas','FontSize',B.nLabel,'Interpreter','none', ...
+    'EdgeColor','k','LineWidth',2,'BackgroundColor','w', ...
+    'VerticalAlignment','top','HorizontalAlignment','left', ...
+    'FitBoxToText','off');
+
+saveFig(fig,fullfile(figOutDir,"Mu1Mu2_BarChart.png"),FIG);               % bar chart
+fig.Visible = 'on';    % show it after saving; the PNG keeps the fixed size
+
+%% Separate mu1 / mu2 Gaussian figures for each subregion
+if ~exist('RG','var'), error('Run the RegionPDF section first.'); end
+gaussWeighted = true;   % true = scaled by component weight (like RegionPDF); false = unit-area shapes
+compList  = ["mu1","mu2"];
+compLabel = ["\mu_1 (noise)","\mu_2 (signal)"];
+compColor = {[0 0 1],[1 0 0]};
+regColors = lines(numel(all_reg));
+delete(fullfile(figOutDir,"Gauss *.png"));
+if gaussWeighted, yLab = 'Weighted density (per log_{10} \muV)';
+else,             yLab = 'Density (unit area, per log_{10} \muV)'; end
+
+for c = 1:2
+    comp = compList(c); gName = char("G"+c);
+    elecY = cell(numel(RG),1); regY = cell(numel(RG),1); yMax = 0;
+    for i = 1:numel(RG)
+        if isempty(RG(i).region), continue; end
+        G = RG(i).(gName);
+        if comp == "mu1"
+            rr = RG(i).rows1; mu = gofTable.muNoise(rr); sd = gofTable.sdNoise(rr); w = gofTable.wNoise(rr);
         else
-            text(xe(gi), ...
-                yl_now(1) + labelOffset, ...
-                "0", ...
-                'HorizontalAlignment','center', ...
-                'VerticalAlignment','bottom', ...
-                'FontSize',12, ...
-                'Color',[0.5 0.5 0.5]);
+            rr = RG(i).rows2; mu = gofTable.mu2(rr);     sd = gofTable.std2(rr);    w = gofTable.weights2(rr);
         end
+        if G.n == 0, continue; end
+        if ~gaussWeighted, w(:) = 1; G.w = 1; end
+        elecY{i} = w(:)'.*gpdf(xgLog,mu(:)',sd(:)');    % one column per electrode
+        regY{i}  = G.w*gpdf(xgLog,G.mu,G.sd);
+        yMax = max([yMax; elecY{i}(:); regY{i}]);
     end
+    if all(cellfun(@isempty,regY)), warning('No %s curves to plot.',comp); continue; end
+    yLimC = [0, 1.1*yMax];
+
+    % ---- one figure per subregion ----
+    for i = 1:numel(RG)
+        if isempty(regY{i}), continue; end
+        G = RG(i).(gName);
+        pale = 0.55 + 0.45*compColor{c};
+        fig = figure('Color','w','Position',[100 100 1000 900], 'Visible', 'off'); ax = axes(fig); hold(ax,'on')
+        hE = plot(ax,10.^xgLog,elecY{i},'Color',pale,'LineWidth',1.5);
+        set(hE,'HandleVisibility','off'); hE(1).HandleVisibility = 'on';
+        hE(1).DisplayName = sprintf('Individual electrodes (n=%d)',size(elecY{i},2));
+        plot(ax,10.^xgLog,regY{i},'Color',compColor{c},'LineWidth',5, ...
+            'DisplayName',sprintf('Regional: %.2f \\muV (%s)',10^G.mu,G.note));
+        xline(ax,10^G.mu,':','Color',compColor{c},'LineWidth',2,'HandleVisibility','off');
+        hold(ax,'off')
+        title(ax,RG(i).region+"  "+compLabel(c))
+        xlabel(ax,'Amplitude (\muV)'); ylabel(ax,yLab);
+        axis(ax,'square'); box(ax,'on'); set(ax,'FontSize',16); ax.LineWidth = 4;
+        ylim(ax,yLimC); legend(ax,'Location','northeast')
+        applyAmpAxis(ax,FIG);
+        scaleFigureFonts(fig,FIG.fontScaleSaved);
+        layoutPlotLegend(ax,FIG.plotPx,FIG.legendSize);
+        saveFig(fig,fullfile(figOutDir,"Gauss "+comp+" "+RG(i).region+".png"),FIG);
+        close(fig)
+    end
+
+    % ---- all subregions overlaid ----
+    fig = figure('Color','w','Position',[100 100 1100 900], 'Visible', 'off'); ax = axes(fig); hold(ax,'on')
+    for i = 1:numel(RG)
+        if isempty(regY{i}), continue; end
+        plot(ax,10.^xgLog,regY{i},'Color',regColors(i,:),'LineWidth',4, ...
+            'DisplayName',sprintf('%s (n=%d)',RG(i).region,RG(i).(gName).n));
+    end
+    hold(ax,'off')
+    title(ax,"All subregions  "+compLabel(c))
+    xlabel(ax,'Amplitude (\muV)'); ylabel(ax,yLab);
+    axis(ax,'square'); box(ax,'on'); set(ax,'FontSize',16); ax.LineWidth = 4;
+    ylim(ax,yLimC); legend(ax,'Location','northeast')
+    applyAmpAxis(ax,FIG);
+    scaleFigureFonts(fig,FIG.fontScaleSaved);
+    layoutPlotLegend(ax,FIG.plotPx,FIG.legendSize);
+    saveFig(fig,fullfile(figOutDir,"Gauss "+comp+" AllRegions.png"),FIG);
+    close(fig)
 end
 
-% Add vertical headroom so the counts are not clipped.
-yl = ylim;
-ylim([yl(1), yl(2) + 0.12*range(yl)])
-
-hold off
-
-%Change b/w low and high gamma
-title("Low Gamma Source Amplitudes Above Noise")
-%title("High Gamma Source Amplitudes Above Noise")
-subtitle("Numbers above bars indicate n (fitted electrode–axon pairs)")
-xlabel("Subregion")
-ylabel("Average log_{10} \muV")
-legend({'\mu_1 (noise)','\mu_2 (signal)'},'Location','eastoutside')
-
-ax=gca;
-ax.FontSize=16;
-axis square
-box on
-ax.LineWidth=4;
-ax.TickLength=[0.05,0.025];
-
-scaleFigureFonts(gcf,FIG.fontScale);
-saveas(gcf, fullfile(figOutDir, "Mu1Mu2_BarChart.png"))
-
-%% Subregion ANOVA + repeated-measures (array-adjusted) tests
-% Assumes each fi = one array/culture recording (the repeated-measures subject).
-% If several fi come from the same culture, replace gofTable.fi with a culture ID.
-measures = ["mu2","muNoise"];
+%% Subregion ANOVA + repeated-measures tests (with summary figures)
+measures  = ["mu2","muNoise"];
 statsXlsx = fullfile(figOutDir,"SubregionStats.xlsx");
 if isfile(statsXlsx), delete(statsXlsx); end
+rng(1,'twister');   % reproducible jitter
 
 for mName = measures
     if mName == "mu2"
         useRow = hasLFP & mu2Valid & isfinite(gofTable.mu2);
-        label  = "mu2 (signal)";
+        label = "\mu_2 (signal)"; tag = "mu2";
     else
         useRow = hasLFP & isfinite(gofTable.muNoise);
-        label  = "mu1 (noise)";
+        label = "\mu_1 (noise)";  tag = "mu1";
     end
 
     S = table(gofTable.(mName)(useRow), ...
@@ -1222,85 +1231,168 @@ for mName = measures
         categorical(gofTable.fi(useRow)), ...
         'VariableNames',{'y','Subregion','Array'});
     S.Subregion = removecats(S.Subregion);
-    regs   = categories(S.Subregion);
-    arrays = categories(S.Array);
+    regs = categories(S.Subregion); arrays = categories(S.Array); nR = numel(regs);
+    fprintf('\n===== %s: %d electrode pairs, %d arrays, %d subregions =====\n', ...
+        tag,height(S),numel(arrays),nR);
+    if nR < 2, warning('%s: fewer than 2 subregions with data; skipping.',tag); continue; end
 
-    fprintf('\n================ %s : %d electrode pairs, %d arrays, %d subregions ================\n', ...
-        label,height(S),numel(arrays),numel(regs));
-    if numel(regs) < 2
-        warning('%s: fewer than 2 subregions with data; skipping.',label); continue
+    pairs = nchoosek(1:nR,2); nP = size(pairs,1);
+    PW = table(string(regs(pairs(:,1))),string(regs(pairs(:,2))), ...
+        nan(nP,1),nan(nP,1),nan(nP,1),nan(nP,1), ...
+        'VariableNames',{'GroupA','GroupB','Diff_log10','p_Tukey','p_RM_Bonf','p_LME_Holm'});
+    for q = 1:nP
+        PW.Diff_log10(q) = mean(S.y(S.Subregion==regs{pairs(q,1)})) - ...
+                           mean(S.y(S.Subregion==regs{pairs(q,2)}));
     end
+    OM = strings(0,5);   % Test | Statistic | p | Corrected p | Notes
 
-    % ---------- (1) One-way ANOVA, Tukey-Kramer post hoc ----------
+    % ---------- (1) One-way ANOVA + Tukey-Kramer ----------
     [pA,tblA,stA] = anova1(S.y,S.Subregion,'off');
     eta2 = tblA{2,2}/tblA{4,2};
-    fprintf('[1] One-way ANOVA: F(%d,%d) = %.3f, p = %.4g, eta^2 = %.3f\n', ...
-        tblA{2,3},tblA{3,3},tblA{2,5},pA,eta2);
+    OM(end+1,:) = ["One-way ANOVA (electrodes)", ...
+        sprintf('F(%d,%d) = %.2f',tblA{2,3},tblA{3,3},tblA{2,5}), fmtP(pA), "—", ...
+        sprintf('η² = %.3f, n = %d',eta2,height(S))];
+    pMainTxt = "One-way ANOVA p = "+fmtP(pA);
     cA = multcompare(stA,'CriticalValueType','tukey-kramer','Display','off');
     gn = string(stA.gnames);
-    tukeyTbl = table(gn(cA(:,1)),gn(cA(:,2)),cA(:,4),cA(:,3),cA(:,5),cA(:,6), ...
-        'VariableNames',{'GroupA','GroupB','Diff_log10','CI_low','CI_high','p_TukeyKramer'});
-    disp(tukeyTbl)
-    writetable(tukeyTbl,statsXlsx,'Sheet',char(mName+"_ANOVA_Tukey"));
+    for k = 1:size(cA,1)
+        q = findPair(PW,gn(cA(k,1)),gn(cA(k,2)));
+        if ~isempty(q), PW.p_Tukey(q) = cA(k,6); end
+    end
 
     % ---------- (2) Repeated-measures ANOVA (arrays = subjects) ----------
-    W = nan(numel(arrays),numel(regs));
+    W = nan(numel(arrays),nR);
     for a = 1:numel(arrays)
-        for s = 1:numel(regs)
+        for s = 1:nR
             sel = S.Array==arrays{a} & S.Subregion==regs{s};
-            if any(sel), W(a,s) = mean(S.y(sel)); end   % average electrodes within array
+            if any(sel), W(a,s) = mean(S.y(sel)); end
         end
     end
-    complete = all(isfinite(W),2);
-    fprintf('[2] Repeated-measures ANOVA: %d/%d arrays have all %d subregions\n', ...
-        sum(complete),numel(arrays),numel(regs));
-    if sum(complete) >= max(3,numel(regs))
+    complete = all(isfinite(W),2); nComp = sum(complete);
+    if nComp >= max(3,nR)
         try
-            vn     = matlab.lang.makeValidName(regs(:)');      % "EC-DG" -> "EC_DG"
+            vn     = matlab.lang.makeValidName(regs(:)');
             wideT  = array2table(W(complete,:),'VariableNames',vn);
             within = table(categorical(regs(:),regs),'VariableNames',{'Subregion'});
-            rm = fitrm(wideT,sprintf('%s-%s ~ 1',vn{1},vn{end}),'WithinDesign',within);
+            rm     = fitrm(wideT,sprintf('%s-%s ~ 1',vn{1},vn{end}),'WithinDesign',within);
             ranTbl = ranova(rm,'WithinModel','Subregion');
-            disp(ranTbl)
-            disp(mauchly(rm))
-            fprintf('    Uncorrected p = %.4g | Greenhouse-Geisser p = %.4g | Huynh-Feldt p = %.4g\n', ...
-                ranTbl.pValue(1),ranTbl.pValueGG(1),ranTbl.pValueHF(1));
+            OM(end+1,:) = ["Repeated-measures ANOVA (arrays)", ...
+                sprintf('F(%g,%g) = %.2f',ranTbl.DF(1),ranTbl.DF(2),ranTbl.F(1)), ...
+                fmtP(ranTbl.pValue(1)), ...
+                "GG "+fmtP(ranTbl.pValueGG(1))+" / HF "+fmtP(ranTbl.pValueHF(1)), ...
+                sprintf('%d complete arrays',nComp)];
             rmPost = multcompare(rm,'Subregion','ComparisonType','bonferroni');
-            disp(rmPost)
-            writetable(ranTbl,statsXlsx,'Sheet',char(mName+"_RMANOVA"),'WriteRowNames',true);
-            writetable(rmPost,statsXlsx,'Sheet',char(mName+"_RM_Bonferroni"));
+            for k = 1:height(rmPost)
+                q = findPair(PW,string(rmPost.Subregion_1(k)),string(rmPost.Subregion_2(k)));
+                if ~isempty(q), PW.p_RM_Bonf(q) = rmPost.pValue(k); end
+            end
+            writetable(ranTbl,statsXlsx,'Sheet',char(tag+"_RMANOVA"),'WriteRowNames',true);
         catch ME
-            warning('%s: repeated-measures ANOVA failed (%s).',label,ME.message);
+            msg = string(ME.message); if strlength(msg) > 40, msg = extractBefore(msg,41)+"…"; end
+            OM(end+1,:) = ["Repeated-measures ANOVA (arrays)","failed","—","—",msg];
         end
     else
-        warning('%s: too few complete arrays for repeated-measures ANOVA; see mixed model.',label);
+        OM(end+1,:) = ["Repeated-measures ANOVA (arrays)","not run","—","—", ...
+            sprintf('only %d/%d arrays have all subregions',nComp,numel(arrays))];
     end
 
     % ---------- (3) Linear mixed model: y ~ Subregion + (1|Array) ----------
     if numel(arrays) >= 2
         lme  = fitlme(S,'y ~ Subregion + (1|Array)');
         aLme = anova(lme,'DFMethod','satterthwaite');
-        fprintf('[3] Mixed model (random intercept per array):\n'); disp(aLme)
-
-        cn    = string(lme.CoefficientNames);
-        beta  = lme.Coefficients.Estimate;
-        pairs = nchoosek(1:numel(regs),2);
-        est = nan(size(pairs,1),1); pv = est;
-        for q = 1:size(pairs,1)
-            H  = zeros(1,numel(cn));
-            ia = find(cn == "Subregion_"+regs{pairs(q,1)});   % reference level -> empty
-            ib = find(cn == "Subregion_"+regs{pairs(q,2)});
-            H(ia) = 1; H(ib) = -1;
-            est(q) = H*beta;
-            pv(q)  = coefTest(lme,H,0,'DFMethod','satterthwaite');
+        it   = find(strcmp(aLme.Term,'Subregion'),1);
+        OM(end+1,:) = ["Mixed model y ~ Subregion + (1|Array)", ...
+            sprintf('F(%d,%.1f) = %.2f',aLme.DF1(it),aLme.DF2(it),aLme.FStat(it)), ...
+            fmtP(aLme.pValue(it)),"Satterthwaite df",sprintf('%d arrays',numel(arrays))];
+        pMainTxt = "Mixed model p = "+fmtP(aLme.pValue(it));
+        cn = string(lme.CoefficientNames);
+        pv = nan(nP,1);
+        for q = 1:nP
+            H = zeros(1,numel(cn));
+            H(cn=="Subregion_"+regs{pairs(q,1)}) =  1;   % reference level -> no match
+            H(cn=="Subregion_"+regs{pairs(q,2)}) = -1;
+            pv(q) = coefTest(lme,H,0,'DFMethod','satterthwaite');
         end
-        lmeTbl = table(string(regs(pairs(:,1))),string(regs(pairs(:,2))),est,pv,holmAdjust(pv), ...
-            'VariableNames',{'GroupA','GroupB','Diff_log10','p_raw','p_Holm'});
-        disp(lmeTbl)
-        writetable(lmeTbl,statsXlsx,'Sheet',char(mName+"_LME_Holm"));
+        PW.p_LME_Holm = holmAdjust(pv);
     end
+
+    % ---------- spreadsheet ----------
+    writetable(array2table(OM,'VariableNames',{'Test','Statistic','p','CorrectedP','Notes'}), ...
+        statsXlsx,'Sheet',char(tag+"_Omnibus"));
+    writetable(PW,statsXlsx,'Sheet',char(tag+"_Pairwise"));
+    disp(OM); disp(PW)
+
+    % p-values used for the matrix and the Sig. column
+    pUse = PW.p_LME_Holm; srcTxt = "mixed model, Holm-adjusted";
+    if all(isnan(pUse)), pUse = PW.p_Tukey; srcTxt = "Tukey-Kramer"; end
+
+    % ================= FIGURE A: data + p-value matrix =================
+    figA = figure('Color','w','Position',[50 50 round([1800 850]*FIG.renderScale)]);
+    tl = tiledlayout(figA,1,2,'TileSpacing','compact','Padding','compact');
+
+    ax1 = nexttile(tl); hold(ax1,'on')
+    cols = lines(nR);
+    for s = 1:nR
+        ys = S.y(S.Subregion==regs{s});
+        xj = s + 0.3*(rand(numel(ys),1)-0.5);
+        scatter(ax1,xj,10.^ys,30,cols(s,:),'filled','MarkerFaceAlpha',0.5);
+        m = mean(ys); se = std(ys)/sqrt(numel(ys));
+        errorbar(ax1,s,10^m,10^m-10^(m-se),10^(m+se)-10^m,'k','LineWidth',3, ...
+            'CapSize',15,'Marker','s','MarkerSize',10,'MarkerFaceColor','k');
+        text(ax1,s,FIG.ampXLim(2),"n="+numel(ys),'HorizontalAlignment','center', ...
+            'VerticalAlignment','top','FontSize',10);
+    end
+    hold(ax1,'off')
+    ax1.YScale = 'log'; ylim(ax1,FIG.ampXLim);
+    yticks(ax1,FIG.ampXTicks); yticklabels(ax1,FIG.ampXTickLabels);
+    xlim(ax1,[0.5 nR+0.5]); xticks(ax1,1:nR); xticklabels(ax1,regs);
+    ylabel(ax1,'Amplitude (\muV)');
+    title(ax1,label+": electrodes, geometric mean ± SE"); subtitle(ax1,pMainTxt);
+    box(ax1,'on'); ax1.LineWidth = 2; ax1.FontSize = 10;
+
+    ax2 = nexttile(tl);
+    Pm = nan(nR);
+    for q = 1:nP, Pm(pairs(q,2),pairs(q,1)) = pUse(q); end
+    Pc = Pm; Pc(Pc < 1e-4) = 1e-4;
+    hI = imagesc(ax2,-log10(Pc)); hI.AlphaData = ~isnan(Pm);
+    colormap(ax2,flipud(hot)); caxis(ax2,[0 4]);
+    cb = colorbar(ax2); cb.Label.String = '-log_{10}(p)'; cb.Ticks = 0:4;
+    for q = 1:nP
+        if isnan(pUse(q)), continue; end
+        v = -log10(max(pUse(q),1e-4)); tc = 'k'; if v > 2.5, tc = 'w'; end
+        cellLbl = {char(fmtP(pUse(q))); char(sigStars(pUse(q)))};   % 2-line label, any lengths
+        text(ax2,pairs(q,1),pairs(q,2),cellLbl, ...
+            'HorizontalAlignment','center','Color',tc,'FontSize',10,'FontWeight','bold');
+    end
+    xticks(ax2,1:nR); xticklabels(ax2,regs); yticks(ax2,1:nR); yticklabels(ax2,regs);
+    xlim(ax2,[0.5 nR-0.5]); ylim(ax2,[1.5 nR+0.5]);
+    axis(ax2,'square'); ax2.TickLength = [0 0]; ax2.FontSize = 10; box(ax2,'on');
+    title(ax2,"Pairwise post-hoc p ("+srcTxt+")");
+    title(tl,label+" across subregions",'FontWeight','bold');
+    scaleFigureFonts(figA,FIG.fontScaleSaved);
+    saveFig(figA,fullfile(figOutDir,"ANOVA Summary "+tag+".png"),FIG);
+
+    % ================= FIGURE B: results tables =================
+    figB = figure('Color','w','Position',[50 50 round([1800 1000]*FIG.renderScale)]);
+    axT = axes(figB,'Position',[0 0 1 1]); axis(axT,'off'); xlim(axT,[0 1]); ylim(axT,[0 1]); hold(axT,'on')
+    text(axT,0.02,0.96,label+" across subregions: omnibus tests",'FontSize',12,'FontWeight','bold');
+    yNext = drawTextTable(axT,["Test","Statistic","p","Corrected p","Notes"], ...
+        OM,0.89,0.045,[0.30 0.16 0.09 0.20 0.25],9);
+    text(axT,0.02,yNext-0.05,"Pairwise post-hoc comparisons (A − B, log_{10} \muV)", ...
+        'FontSize',12,'FontWeight','bold');
+    body = [PW.GroupA+" vs "+PW.GroupB, compose("%.3f",PW.Diff_log10), ...
+        compose("%.2f×",10.^PW.Diff_log10), fmtP(PW.p_Tukey), fmtP(PW.p_RM_Bonf), ...
+        fmtP(PW.p_LME_Holm), sigStars(pUse)];
+    yEnd = drawTextTable(axT,["Comparison","Δ log10","Fold (A/B)","Tukey p", ...
+        "RM Bonferroni p","Mixed-model Holm p","Sig."],body,yNext-0.11,0.04, ...
+        [0.22 0.10 0.11 0.12 0.15 0.18 0.08],9);
+    text(axT,0.02,yEnd-0.04,"Sig. uses "+srcTxt+".  * p<0.05, ** p<0.01, *** p<0.001, " + ...
+        "ns = not significant, n/a = test not run.",'FontSize',8,'Interpreter','none');
+    hold(axT,'off')
+    scaleFigureFonts(figB,FIG.fontScaleSaved);
+    saveFig(figB,fullfile(figOutDir,"ANOVA Table "+tag+".png"),FIG);
 end
-fprintf('\nStatistics written to %s\n',statsXlsx); 
+fprintf('\nStatistics written to %s\n',statsXlsx);
 
 %% ===================== Local functions =====================
 function T = tailDensityCheck(x,edgesLog,P)
@@ -1483,58 +1575,65 @@ if isempty(f), C.failedText = "none"; else, C.failedText = strjoin(f,", "); end
 end
 
 function [fig,drewMu2] = plotGmmDiagnostic(x,edgesLog,name,M,C,muK1,sdK1,T,P)
-fig = figure('Visible','off','Color','w','Position',[100 100 1300 950]); hold on
-ax = gca;
+G  = P.FIG.gmm;
+lw = G.plotLine;
+fig = figure('Visible','off','Color','w','Units','pixels','Position',[100 100 1400 1200]);
+ax = axes(fig); hold(ax,'on')
 
-% Density per log10 unit (same values as before), drawn on raw-uV edges
 pdfVals = histcounts(x,edgesLog,'Normalization','pdf');
 histogram(ax,'BinEdges',10.^edgesLog,'BinCounts',pdfVals, ...
     'FaceColor',[0.55 0.78 1.00],'EdgeColor',[0.10 0.25 0.40], ...
     'FaceAlpha',0.65,'DisplayName','Observed data');
 
 pad = max(0.1*range(x),0.1);
-xg  = linspace(min(x)-pad,max(x)+pad,2000)';   % model evaluated in log10 units
-uv  = 10.^xg;                                   % ...and plotted in uV
+xg  = linspace(min(x)-pad,max(x)+pad,2000)';
+uv  = 10.^xg;
 drewMu2 = ~isempty(C) && C.valid;
 
-xline(P.minMu2_uV,'k:','LineWidth',1.5, ...
+xline(ax,P.minMu2_uV,'k:','LineWidth',lw/2, ...
     'DisplayName',sprintf('\\mu_2 floor (%.1f \\muV)',P.minMu2_uV));
-yline(P.tailMinDensity,':','Color',[0.4 0.4 0.4], ...
+yline(ax,P.tailMinDensity,':','Color',[0.4 0.4 0.4],'LineWidth',lw/2, ...
     'DisplayName',sprintf('Tail density %.2f',P.tailMinDensity));
 
 if drewMu2
     dN = noiseDensity(M,xg);
     dS = M.w2*normpdf(xg,M.mu2,M.sd2);
-    plot(uv,dN,'b-','LineWidth',3,'DisplayName', ...
+    plot(ax,uv,dN,'b-','LineWidth',lw,'DisplayName', ...
         sprintf('Noise: \\mu_1 = %.2f \\muV (%d comp.)',10^M.muN,numel(M.noiseIdx)));
-    plot(uv,dS,'r-','LineWidth',3,'DisplayName', ...
+    plot(ax,uv,dS,'r-','LineWidth',lw,'DisplayName', ...
         sprintf('Signal: \\mu_2 = %.1f \\muV',10^M.mu2));
-    plot(uv,dN+dS,'k--','LineWidth',2,'DisplayName','Total model');
-    xline(10^M.muN,'b:','LineWidth',2,'HandleVisibility','off');
-    xline(10^M.mu2,'r:','LineWidth',2,'HandleVisibility','off');
+    plot(ax,uv,dN+dS,'k--','LineWidth',0.67*lw,'DisplayName','Total model');
+    xline(ax,10^M.muN,'b:','LineWidth',lw/2,'HandleVisibility','off');
+    xline(ax,10^M.mu2,'r:','LineWidth',lw/2,'HandleVisibility','off');
     if isfinite(M.bnd)
-        xline(10^M.bnd,'m-','LineWidth',3, ...
+        xline(ax,10^M.bnd,'m-','LineWidth',lw, ...
             'DisplayName',sprintf('Boundary = %.1f \\muV',10^M.bnd));
     end
-    ttl = sprintf('PASS (%s; %s) | \\mu_1=%.2f \\muV, \\mu_2=%.1f \\muV, w_2=%.3f', ...
-        char(C.validBy),char(M.src),10^M.muN,10^M.mu2,M.w2);
+    statusLines = "PASS (" + C.validBy + "; " + M.src + ")";
+    statTxt = sprintf('\\mu_1 = %.2f \\muV,  \\mu_2 = %.1f \\muV,  w_2 = %.3f', ...
+        10^M.muN,10^M.mu2,M.w2);
 else
-    plot(uv,normpdf(xg,muK1,sdK1),'b-','LineWidth',3, ...
+    plot(ax,uv,normpdf(xg,muK1,sdK1),'b-','LineWidth',lw, ...
         'DisplayName',sprintf('\\mu_1 (single Gaussian) = %.2f \\muV',10^muK1));
-    xline(10^muK1,'b:','LineWidth',2,'HandleVisibility','off');
+    xline(ax,10^muK1,'b:','LineWidth',lw/2,'HandleVisibility','off');
     if isempty(C), ft = "all fits failed"; else, ft = C.failedText; end
-    ttl = sprintf('FAIL | \\mu_1=%.2f \\muV, SD_1=%.3f log_{10} | failed: %s', ...
-        10^muK1,sdK1,char(ft));
+    parts = split(string(ft),", ");
+    parts(1) = "FAIL: " + parts(1);
+    statusLines = wrapList(parts,50);          % lower 50 if lines still overflow
+    statTxt = sprintf('\\mu_1 = %.2f \\muV,  SD_1 = %.3f log_{10}',10^muK1,sdK1);
 end
 tailTxt = sprintf('Tail: %.0f%% of bins above floor have pdf \\geq %.2f', ...
     100*T.fracDense,P.tailMinDensity);
 
-title({char(name),ttl,tailTxt},'FontSize',9);
+title(ax,cellstr([string(name); statusLines(:); string(statTxt); string(tailTxt)]));
 applyAmpAxis(ax,P.FIG);
 applyPdfAxis(ax,P);
-xlabel('Amplitude (\muV)'); ylabel('Probability Density (per log_{10} \muV)');
-legend('show','Location','best'); box on; hold off
-scaleFigureFonts(fig,P.FIG.fontScale);
+xlabel(ax,'Amplitude (\muV)');
+ylabel(ax,'Probability Density (per log_{10} \muV)');
+legend(ax,'show');
+box(ax,'on'); hold(ax,'off')
+styleAxes(ax,G);
+layoutPlotLegend(ax,G.plotPx,G.legend);   % must be last
 end
 
 function applyPdfAxis(ax,P)
@@ -1573,4 +1672,186 @@ p = p(:); m = numel(p);
 [ps,ord] = sort(p);
 adj = min(1, cummax((m-(1:m)'+1).*ps));
 pAdj = nan(m,1); pAdj(ord) = adj;
+end
+
+function y = gpdf(x,m,s)
+% Normal pdf with implicit expansion (x column, m/s row -> one column per curve)
+y = exp(-0.5*((x-m)./s).^2)./(sqrt(2*pi)*s);
+end
+
+function G = regionGaussian(mu,sd,w,mode)
+ok = isfinite(mu) & isfinite(sd) & isfinite(w);
+mu = mu(ok); sd = sd(ok); w = w(ok);
+G = struct('mu',NaN,'sd',NaN,'w',NaN,'n',numel(mu),'note',"");
+if isempty(mu), return; end
+G.mu = mean(mu);
+if mode == "pooled"
+    G.sd = sqrt(mean(sd.^2) + var(mu,1)); G.w = mean(w); G.note = "pooled SD";
+elseif numel(mu) >= 2 && var(mu) > 0
+    G.sd = std(mu); G.w = max(w); G.note = "SD across electrodes";
+else
+    G.sd = sd(1);   G.w = w(1);   G.note = "single electrode, own SD";
+end
+end
+
+function q = findPair(PW,a,b)
+q = find((PW.GroupA==a & PW.GroupB==b) | (PW.GroupA==b & PW.GroupB==a),1);
+end
+
+function s = fmtP(p)
+s = strings(size(p));
+for k = 1:numel(p)
+    if isnan(p(k)),     s(k) = "n/a";
+    elseif p(k) < 0.001, s(k) = "<0.001";
+    else,                s(k) = sprintf('%.3f',p(k)); end
+end
+end
+
+function s = sigStars(p)
+s = strings(size(p));
+for k = 1:numel(p)
+    if isnan(p(k)),      s(k) = "";
+    elseif p(k) < 0.001, s(k) = "***";
+    elseif p(k) < 0.01,  s(k) = "**";
+    elseif p(k) < 0.05,  s(k) = "*";
+    else,                s(k) = "ns"; end
+end
+end
+
+function yEnd = drawTextTable(ax,hdr,body,yTop,rowH,colW,fs)
+colW = colW(:)'/sum(colW)*0.96;
+xL = 0.02 + [0 cumsum(colW(1:end-1))];
+nC = numel(hdr);
+text(ax,xL,repmat(yTop,1,nC),cellstr(hdr),'FontWeight','bold','FontSize',fs, ...
+    'Interpreter','none','VerticalAlignment','middle');
+line(ax,[0.02 0.98],[1 1]*(yTop-rowH/2),'Color','k','LineWidth',1.5);
+for r = 1:size(body,1)
+    y = yTop - r*rowH;
+    if mod(r,2) == 0
+        patch(ax,[0.02 0.98 0.98 0.02],[y-rowH/2 y-rowH/2 y+rowH/2 y+rowH/2], ...
+            [0.94 0.94 0.94],'EdgeColor','none');
+    end
+    text(ax,xL,repmat(y,1,nC),cellstr(body(r,:)),'FontSize',fs, ...
+        'Interpreter','none','VerticalAlignment','middle');
+end
+yEnd = yTop - size(body,1)*rowH - rowH/2;
+line(ax,[0.02 0.98],[yEnd yEnd],'Color','k','LineWidth',1.5);
+end
+
+function styleAxes(ax,S)
+% Apply explicit font sizes and line widths from FIG.gmm or FIG.bar.
+% The order matters: setting ax.FontSize resets the label, title and legend sizes.
+ax.FontSize = S.tick;
+ax.LabelFontSizeMultiplier = 1;
+ax.TitleFontSizeMultiplier = 1;
+ax.XLabel.FontSize = S.label;
+ax.YLabel.FontSize = S.label;
+ax.Title.FontSize  = S.title;
+if isfield(S,'subtitle') && isprop(ax,'Subtitle')
+    ax.Subtitle.FontSize = S.subtitle;
+end
+ax.LineWidth = S.axLine;
+if ~isempty(ax.Legend), ax.Legend.FontSize = S.legend; end
+setappdata(ancestor(ax,'figure'),'fontsScaled',true);   % stop scaleFigureFonts from doubling these
+end
+
+function lines = wrapList(parts,maxChars)
+% Join comma-separated items into lines no longer than maxChars characters.
+lines = strings(0,1); cur = "";
+for k = 1:numel(parts)
+    if cur == "", cand = parts(k); else, cand = cur + ", " + parts(k); end
+    if strlength(cand) > maxChars && cur ~= ""
+        lines(end+1,1) = cur; cur = parts(k);
+    else
+        cur = cand;
+    end
+end
+if cur ~= "", lines(end+1,1) = cur; end
+end
+
+function layoutPlotLegend(ax,plotPx,fs,padTop)
+% Fixed-size plot box, one-column legend to its right, figure sized to fit.
+% Call this LAST, after styleAxes / scaleFigureFonts.
+if nargin < 4, padTop = 40; end   % extra room above the title (px)
+fig = ancestor(ax,'figure');
+fig.Units = 'pixels';
+fig.PaperPositionMode = 'auto';
+pad = 30;    % outer margin (px)
+gap = 40;    % space between plot and legend (px)
+
+lgd = ax.Legend;
+if ~isempty(lgd)
+    lgd.FontSize      = fs;
+    lgd.ItemTokenSize = [20 12];
+    lgd.NumColumns    = 1;
+    lgd.Location      = 'none';
+    lgd.Units         = 'pixels';
+    lgd.Box           = 'on';
+end
+
+% Start with a large temporary canvas so nothing is clipped while measuring
+scr = get(groot,'ScreenSize');
+fig.Position(3:4) = min([plotPx(1)+600, plotPx(2)+400], scr(3:4)-50);
+ax.Units = 'pixels';
+ax.PositionConstraint = 'innerposition';   % before R2020a: ax.ActivePositionProperty = 'position';
+ax.InnerPosition = [pad pad plotPx];
+drawnow
+ti = ax.TightInset;                        % [left bottom right top] in px
+
+% Measure the title itself (multi-line titles are often underestimated)
+oldU = ax.Title.Units;
+ax.Title.Units = 'pixels';
+ext = ax.Title.Extent;                     % relative to the axes' bottom-left corner
+ax.Title.Units = oldU;
+topNeed = max(ti(4), ext(2) + ext(4) - plotPx(2));
+
+left   = ti(1) + pad;
+bottom = ti(2) + pad;
+ax.InnerPosition = [left bottom plotPx];
+
+figW = left + plotPx(1) + ti(3) + pad;
+figH = bottom + plotPx(2) + topNeed + padTop;
+
+if ~isempty(lgd)
+    drawnow
+    lp   = lgd.Position;
+    lgdX = left + plotPx(1) + ti(3) + gap;
+    lgdY = max(pad, bottom + plotPx(2) - lp(4));   % top-aligned with the plot
+    lgd.Position = [lgdX lgdY lp(3) lp(4)];
+    figW = lgdX + lp(3) + pad;
+    figH = max(figH, lgdY + lp(4) + pad);
+end
+fig.Position(3:4) = [figW figH];
+
+% Second pass: re-measure after the resize and grow the top if needed
+drawnow
+ti2 = ax.TightInset;
+needH = bottom + plotPx(2) + ti2(4) + padTop;
+if needH > fig.Position(4)
+    fig.Position(4) = needH;
+end
+
+% Warn if the figure is taller than the screen (Windows may clip it)
+scr = get(groot,'ScreenSize');
+if fig.Position(4) > scr(4) || fig.Position(3) > scr(3)
+    warning(['Figure (%d x %d px) is larger than the screen (%d x %d px) and may be clipped. ' ...
+        'Reduce plotPx or the title font size.'], ...
+        round(fig.Position(3)),round(fig.Position(4)),scr(3),scr(4));
+end
+end
+
+function S = scaleSizes(S,s)
+% Multiply every size field (pixels, points, line widths) by s.
+for f = ["figPx","plotPx","tick","label","title","subtitle", ...
+         "legend","nLabel","axLine","plotLine"]
+    if isfield(S,f)
+        if endsWith(f,"Px"), S.(f) = round(S.(f)*s); else, S.(f) = S.(f)*s; end
+    end
+end
+end
+
+function saveFig(fig,file,FIG)
+% Save at a fixed DPI: PNG pixels = figure size in inches x exportDPI.
+fig.PaperPositionMode = 'auto';
+print(fig,file,'-dpng',sprintf('-r%d',FIG.exportDPI));
 end
