@@ -63,7 +63,7 @@ well_spike_dyn=load("C:\BrewerLabResearch\OneDrive_1_7-16-2025\Well Spikes 5SD M
 well_spike_dyn=well_spike_dyn.well_spike_dynamics_table;
 
 % all_reg=[interRegions,"EC-CA1"];
-all_reg=[interRegions];
+all_reg=interRegions;
 %all_reg=["EC-DG"];
 % ===== Global figure settings (used by every plot) =====
 FIG = struct();
@@ -1027,190 +1027,343 @@ end
 fprintf('\n--- groups entering the ANOVA ---\n');
 disp(unique(g))
 fprintf('regions with a mu2 group: %d of %d\n', numel(unique(gmu2)), numel(all_reg));
-%% Make bar chart
+%% Reference-style subregion figures and grouped bar chart
+% Run this after the preceding RegionPDF section, which builds RG.
+%
+% Each region figure contains:
+%   - Average per-pair amplitude histogram
+%   - Pale individual electrode-axon-pair curves
+%   - Bold regional mu1 and mu2 curves
+%
+% Sample sizes are printed to the Command Window rather than
+% being placed on the figures.
 
-if isempty(stats)
-    error('stats is empty -- the main ANOVA was skipped. Nothing to plot.');
+if ~exist('RG','var')
+    error('Run the preceding RegionPDF section first to build RG.');
 end
 
-grpNames = string(stats.grpnames{1});
-means = nan(length(all_reg),2);      % rows = regions, col 1 = mu1, col 2 = mu2
-SEs   = nan(length(all_reg),2);
-nPerGroup = zeros(length(all_reg),2);
+% Evaluate the PDFs in log10 amplitude, but plot against raw uV.
+% applyAmpAxis will display these raw values with logarithmic spacing.
+plotX_log = linspace(log10(FIG.ampXLim(1)), ...
+                     log10(FIG.ampXLim(2)), 2000)';
+plotAmplitude = 10.^plotX_log;
 
-% OLD: do not reconstruct validity from boundaries alone.
-%{
-if ~exist('mu2Valid','var')
-    mu2Valid = false(height(gofTable),1);
-    for r = 1:height(gofTable)
-        if iscell(gofTable.boundaries)
-            b = gofTable.boundaries{r};
-        else
-            b = gofTable.boundaries(r);
+% binEdges is the global amplitude range established earlier.
+histEdgesLog = log10(binEdges);
+
+% Colors
+blue = [0.05 0.30 0.95];
+red  = [0.90 0.08 0.08];
+
+% Pale colors make the individual curves look translucent.
+% Using pale RGB colors also works reliably in PNG exports.
+paleBlue = 0.72*[1 1 1] + 0.28*blue;
+paleRed  = 0.72*[1 1 1] + 0.28*red;
+
+nRegions = numel(all_reg);
+
+% Values for the grouped bar chart:
+% column 1 = mu1; column 2 = mu2.
+barMeans = nan(nRegions,2);
+barSE    = nan(nRegions,2);
+barN     = zeros(nRegions,2);
+
+fprintf('\n--- Sample sizes for subregion figures ---\n');
+fprintf('Counts refer to electrode-axon pairs.\n\n');
+
+for i = 1:nRegions
+
+    % All pairs in this subregion with usable amplitude data.
+    regRows = find( ...
+        LFPTable.Subregion == all_reg(i) & hasLFP);
+
+    if isempty(regRows) || i > numel(RG) || isempty(RG(i).region)
+        fprintf('%s: no usable LFP data\n',char(all_reg(i)));
+        continue
+    end
+
+    rows1 = RG(i).rows1;
+    rows2 = RG(i).rows2;
+
+    G1 = RG(i).G1;
+    G2 = RG(i).G2;
+
+    if G1.n == 0
+        fprintf('%s: no usable mu1 estimates\n',char(all_reg(i)));
+        continue
+    end
+
+    % Make one PDF per pair, then average the PDFs. This gives
+    % each pair equal weight in the background histogram.
+    pairPdf = nan(numel(regRows),numel(histEdgesLog)-1);
+
+    for j = 1:numel(regRows)
+        amplitudes = LFPTable.LFP{regRows(j)}(:);
+        amplitudes = amplitudes( ...
+            isfinite(amplitudes) & amplitudes > 0);
+
+        x = log10(amplitudes);
+
+        pairPdf(j,:) = histcounts( ...
+            x, histEdgesLog, 'Normalization','pdf');
+    end
+
+    meanPdf = mean(pairPdf,1,'omitnan');
+
+    fig = figure( ...
+        'Color','w', ...
+        'Visible','off', ...
+        'Units','pixels', ...
+        'Position',[100 100 650 570]);
+
+    ax = axes(fig);
+    hold(ax,'on');
+
+    % Background histogram
+    % Bin heights remain densities per log10(uV), calculated above.
+    % Bin positions are raw amplitude in uV.
+    histogram(ax, ...
+        'BinEdges',10.^histEdgesLog, ...
+        'BinCounts',meanPdf, ...
+        'FaceColor',[0.25 0.55 0.85], ...
+        'FaceAlpha',0.38, ...
+        'EdgeColor','none', ...
+        'HandleVisibility','off');
+
+    % Pale individual mu1 curves
+    for j = 1:numel(rows1)
+        r = rows1(j);
+
+        if ~isfinite(gofTable.sdNoise(r)) || ...
+                gofTable.sdNoise(r) <= 0 || ...
+                ~isfinite(gofTable.wNoise(r))
+            continue
         end
-        if ~isempty(b) && all(isfinite(b)) && gofTable.mu2(r) > b(1)
-            mu2Valid(r) = true;
+
+        y = gofTable.wNoise(r) .* gpdf( ...
+            plotX_log, ...
+            gofTable.muNoise(r), ...
+            gofTable.sdNoise(r));
+
+        plot(ax,plotAmplitude,y, ...
+            'Color',paleBlue, ...
+            'LineWidth',1.1, ...
+            'HandleVisibility','off');
+    end
+
+    % Pale individual mu2 curves
+    for j = 1:numel(rows2)
+        r = rows2(j);
+
+        if ~isfinite(gofTable.std2(r)) || ...
+                gofTable.std2(r) <= 0 || ...
+                ~isfinite(gofTable.weights2(r))
+            continue
         end
-    end
-end
-%}
 
-% NEW: use the same validity definition as the preceding analysis.
-if ~exist('mu2Valid','var')
-    if ismember("mu2Valid", ...
-            string(gofTable.Properties.VariableNames))
-        mu2Valid = logical(gofTable.mu2Valid);
-    else
-        error(['gofTable.mu2Valid is missing. Run the per-axon ' ...
-            'bimodality-criteria section before this section.']);
-    end
-end
+        y = gofTable.weights2(r) .* gpdf( ...
+            plotX_log, ...
+            gofTable.mu2(r), ...
+            gofTable.std2(r));
 
-for i = 1:length(all_reg)
-    i1 = find(grpNames == all_reg(i)+" mu1",1);
-    i2 = find(grpNames == all_reg(i)+" mu2",1);
-    if ~isempty(i1), means(i,1)=m(i1,1); SEs(i,1)=m(i1,2); end
-    if ~isempty(i2), means(i,2)=m(i2,1); SEs(i,2)=m(i2,2); end
-
-    sel = gofTable.Subregion == all_reg(i);
-
-    % OLD: this counted skipped and failed rows.
-    % nPerGroup(i,1) = sum(sel);
-
-    % NEW: count only the finite fitted mu1 values that entered the ANOVA.
-    validMu1Selection = sel & isfinite(gofTable.muNoise);
-
-    nPerGroup(i,1) = sum(validMu1Selection);
-    nPerGroup(i,2) = sum(sel & mu2Valid);
-end
-
-myCats = reordercats(categorical(all_reg),all_reg);
-B = FIG.bar;
-
-fig = figure('Color','w','Units','pixels','Position',[50 50 B.figPx], ...
-    'Visible','off','PaperPositionMode','auto');
-ax = axes(fig,'Units','normalized','Position',[0.08 0.14 0.50 0.72]);  % left part of the canvas
-
-hBar = bar(ax,myCats,means);
-hold(ax,'on')
-for s = 1:size(means,2)
-    xe = hBar(s).XEndPoints;
-    ok = isfinite(means(:,s));
-    errorbar(ax,xe(ok)',means(ok,s),SEs(ok,s),'k','LineStyle','none', ...
-        'LineWidth',0.6*B.axLine,'CapSize',18,'HandleVisibility','off');
-end
-hold(ax,'off')
-
-% Change b/w low and high gamma
-%title(ax,"Low Gamma Source Amplitudes Above Noise")
-title(ax,"High Gamma Source Amplitudes Above Noise")
-subtitle(ax,"Sample sizes are listed in the box at right")
-xlabel(ax,"Subregion")
-ylabel(ax,"Average log_{10} \muV")
-axis(ax,'square'); box(ax,'on')
-ax.TickLength = [0.02 0.01];
-legend(ax,{'\mu_1 (noise)','\mu_2 (signal)'});
-styleAxes(ax,B);
-
-% Legend at the top of the right column
-lgd = ax.Legend;
-lgd.Location = 'none';
-lgd.Units = 'normalized';
-lgd.Position(1:2) = [0.62, 0.86 - lgd.Position(4)];
-
-% Separate text box with the n for each bar
-muC = char(956);   % the μ character
-hdr = sprintf('%-9s %8s %8s','Region',[muC '1'],[muC '2']);
-rowTxt = strings(numel(all_reg),1);
-for i = 1:numel(all_reg)
-    rowTxt(i) = sprintf('%-9s %8d %8d',all_reg(i),nPerGroup(i,1),nPerGroup(i,2));
-end
-boxTxt = ["n (electrode–axon pairs)"; ""; string(hdr); rowTxt];
-
-annotation(fig,'textbox',[0.62 0.14 0.36 0.52], ...
-    'String',cellstr(boxTxt), ...
-    'FontName','Consolas','FontSize',B.nLabel,'Interpreter','none', ...
-    'EdgeColor','k','LineWidth',2,'BackgroundColor','w', ...
-    'VerticalAlignment','top','HorizontalAlignment','left', ...
-    'FitBoxToText','off');
-
-saveFig(fig,fullfile(figOutDir,"Mu1Mu2_BarChart.png"),FIG);               % bar chart
-fig.Visible = 'on';    % show it after saving; the PNG keeps the fixed size
-
-%% Separate mu1 / mu2 Gaussian figures for each subregion
-if ~exist('RG','var'), error('Run the RegionPDF section first.'); end
-gaussWeighted = true;   % true = scaled by component weight (like RegionPDF); false = unit-area shapes
-compList  = ["mu1","mu2"];
-compLabel = ["\mu_1 (noise)","\mu_2 (signal)"];
-compColor = {[0 0 1],[1 0 0]};
-regColors = lines(numel(all_reg));
-delete(fullfile(figOutDir,"Gauss *.png"));
-if gaussWeighted, yLab = 'Weighted density (per log_{10} \muV)';
-else,             yLab = 'Density (unit area, per log_{10} \muV)'; end
-
-for c = 1:2
-    comp = compList(c); gName = char("G"+c);
-    elecY = cell(numel(RG),1); regY = cell(numel(RG),1); yMax = 0;
-    for i = 1:numel(RG)
-        if isempty(RG(i).region), continue; end
-        G = RG(i).(gName);
-        if comp == "mu1"
-            rr = RG(i).rows1; mu = gofTable.muNoise(rr); sd = gofTable.sdNoise(rr); w = gofTable.wNoise(rr);
-        else
-            rr = RG(i).rows2; mu = gofTable.mu2(rr);     sd = gofTable.std2(rr);    w = gofTable.weights2(rr);
-        end
-        if G.n == 0, continue; end
-        if ~gaussWeighted, w(:) = 1; G.w = 1; end
-        elecY{i} = w(:)'.*gpdf(xgLog,mu(:)',sd(:)');    % one column per electrode
-        regY{i}  = G.w*gpdf(xgLog,G.mu,G.sd);
-        yMax = max([yMax; elecY{i}(:); regY{i}]);
-    end
-    if all(cellfun(@isempty,regY)), warning('No %s curves to plot.',comp); continue; end
-    yLimC = [0, 1.1*yMax];
-
-    % ---- one figure per subregion ----
-    for i = 1:numel(RG)
-        if isempty(regY{i}), continue; end
-        G = RG(i).(gName);
-        pale = 0.55 + 0.45*compColor{c};
-        fig = figure('Color','w','Position',[100 100 1000 900], 'Visible', 'off'); ax = axes(fig); hold(ax,'on')
-        hE = plot(ax,10.^xgLog,elecY{i},'Color',pale,'LineWidth',1.5);
-        set(hE,'HandleVisibility','off'); hE(1).HandleVisibility = 'on';
-        hE(1).DisplayName = sprintf('Individual electrodes (n=%d)',size(elecY{i},2));
-        plot(ax,10.^xgLog,regY{i},'Color',compColor{c},'LineWidth',5, ...
-            'DisplayName',sprintf('Regional: %.2f \\muV (%s)',10^G.mu,G.note));
-        xline(ax,10^G.mu,':','Color',compColor{c},'LineWidth',2,'HandleVisibility','off');
-        hold(ax,'off')
-        title(ax,RG(i).region+"  "+compLabel(c))
-        xlabel(ax,'Amplitude (\muV)'); ylabel(ax,yLab);
-        axis(ax,'square'); box(ax,'on'); set(ax,'FontSize',16); ax.LineWidth = 4;
-        ylim(ax,yLimC); legend(ax,'Location','northeast')
-        applyAmpAxis(ax,FIG);
-        scaleFigureFonts(fig,FIG.fontScaleSaved);
-        layoutPlotLegend(ax,FIG.plotPx,FIG.legendSize);
-        saveFig(fig,fullfile(figOutDir,"Gauss "+comp+" "+RG(i).region+".png"),FIG);
-        close(fig)
+        plot(ax,plotAmplitude,y, ...
+            'Color',paleRed, ...
+            'LineWidth',1.1, ...
+            'HandleVisibility','off');
     end
 
-    % ---- all subregions overlaid ----
-    fig = figure('Color','w','Position',[100 100 1100 900], 'Visible', 'off'); ax = axes(fig); hold(ax,'on')
-    for i = 1:numel(RG)
-        if isempty(regY{i}), continue; end
-        plot(ax,10.^xgLog,regY{i},'Color',regColors(i,:),'LineWidth',4, ...
-            'DisplayName',sprintf('%s (n=%d)',RG(i).region,RG(i).(gName).n));
+    % Bold regional mu1 curve
+    y1 = G1.w .* gpdf(plotX_log,G1.mu,max(G1.sd,1e-6));
+
+    plot(ax,plotAmplitude,y1, ...
+        'Color',blue, ...
+        'LineWidth',2.7, ...
+        'DisplayName','\mu_1');
+
+    % Bold regional mu2 curve and pale red fill
+    if G2.n > 0
+        y2 = G2.w .* gpdf(plotX_log,G2.mu,max(G2.sd,1e-6));
+
+        area(ax,plotAmplitude,y2, ...
+            'FaceColor',red, ...
+            'FaceAlpha',0.12, ...
+            'EdgeColor','none', ...
+            'HandleVisibility','off');
+
+        plot(ax,plotAmplitude,y2, ...
+            'Color',red, ...
+            'LineWidth',2.7, ...
+            'DisplayName','\mu_2');
     end
-    hold(ax,'off')
-    title(ax,"All subregions  "+compLabel(c))
-    xlabel(ax,'Amplitude (\muV)'); ylabel(ax,yLab);
-    axis(ax,'square'); box(ax,'on'); set(ax,'FontSize',16); ax.LineWidth = 4;
-    ylim(ax,yLimC); legend(ax,'Location','northeast')
+
+    hold(ax,'off');
+
+    % A), B), C), etc., to match the reference.
+    panelLetter = char(64+i);
+    title(ax,sprintf('%c) %s',panelLetter,char(all_reg(i))));
+
+    xlabel(ax,'Amplitude (\muV)');
+    ylabel(ax,'Probability density (per log_{10} \muV)');
+
+    % Already defined in your script:
+    % x-axis is logarithmic, with ticks at 0.1, 1, 10, 100, 1000 uV.
     applyAmpAxis(ax,FIG);
-    scaleFigureFonts(fig,FIG.fontScaleSaved);
-    layoutPlotLegend(ax,FIG.plotPx,FIG.legendSize);
-    saveFig(fig,fullfile(figOutDir,"Gauss "+comp+" AllRegions.png"),FIG);
-    close(fig)
+
+    % Fixed density axis.
+    ax.YScale = 'linear';
+    ylim(ax,[0 2]);
+    yticks(ax,0:0.2:2);
+    ax.YLimMode = 'manual';
+    ax.YTickMode = 'manual';
+
+    axis(ax,'square');
+    box(ax,'on');
+
+    ax.LineWidth = 1.3;
+    ax.FontSize = 15;
+
+    legend(ax,'Location','northeast','Box','off');
+
+    % Save each subregion as a separate PNG.
+    saveFig(fig,fullfile(figOutDir, ...
+        "RegionComponents "+all_reg(i)+".png"),FIG);
+
+    close(fig);
+
+    % Collect the same pair-level estimates for the bar chart.
+    values1 = gofTable.muNoise(rows1);
+    values2 = gofTable.mu2(rows2);
+
+    barN(i,1) = numel(values1);
+    barN(i,2) = numel(values2);
+
+    if ~isempty(values1)
+        barMeans(i,1) = mean(values1);
+        barSE(i,1) = std(values1)/sqrt(numel(values1));
+    end
+
+    if ~isempty(values2)
+        barMeans(i,2) = mean(values2);
+        barSE(i,2) = std(values2)/sqrt(numel(values2));
+    end
+
+    % For example: mu2: n = 5 of 11.
+    fprintf('%-8s  mu1: n = %d of %d; mu2: n = %d of %d\n', ...
+        char(all_reg(i)), ...
+        numel(rows1),numel(regRows), ...
+        numel(rows2),numel(regRows));
+
 end
 
+%% Reference-style grouped bar chart
+% Preserve the existing statistics calculated in log10 amplitude.
+% Back-transform them to raw uV for display on a logarithmic y-axis.
+
+barMeans_uV = 10.^barMeans;
+
+% Back-transformed mean +/- SE endpoints.
+% These become asymmetric error bars in raw amplitude coordinates.
+barLower_uV = 10.^(barMeans - barSE);
+barUpper_uV = 10.^(barMeans + barSE);
+
+barErrLower_uV = barMeans_uV - barLower_uV;
+barErrUpper_uV = barUpper_uV - barMeans_uV;
+
+fig = figure( ...
+    'Color','w', ...
+    'Visible','off', ...
+    'Units','pixels', ...
+    'Position',[100 100 800 800]);
+
+ax = axes(fig);
+
+regCats = reordercats(categorical(all_reg),all_reg);
+
+% A log axis cannot include a zero baseline.
+% Use the requested lower amplitude limit as the bar baseline.
+bars = bar(ax,regCats,barMeans_uV, ...
+    'grouped', ...
+    'BaseValue',FIG.ampXLim(1));
+
+bars(1).FaceColor = blue;
+bars(2).FaceColor = red;
+
+% Amplitude is on the Y-axis for this chart.
+ax.YScale = 'log';
+
+hold(ax,'on');
+
+for component = 1:2
+
+    ok = isfinite(barMeans_uV(:,component)) & ...
+         isfinite(barErrLower_uV(:,component)) & ...
+         isfinite(barErrUpper_uV(:,component)) & ...
+         barMeans_uV(:,component) > 0;
+
+    xEnd = bars(component).XEndPoints;
+    xEnd = xEnd(:);
+
+    errorbar(ax, ...
+        xEnd(ok), ...
+        barMeans_uV(ok,component), ...
+        barErrLower_uV(ok,component), ...
+        barErrUpper_uV(ok,component), ...
+        'k', ...
+        'LineStyle','none', ...
+        'LineWidth',1.5, ...
+        'CapSize',10, ...
+        'HandleVisibility','off');
+end
+
+hold(ax,'off');
+
+title(ax,'F) Geometric mean amplitude');
+xlabel(ax,'Subregion');
+ylabel(ax,'Amplitude (\muV)');
+
+legend(ax,bars, ...
+    {'\mu_1 (noise)','\mu_2 (signal)'}, ...
+    'Location','northeast', ...
+    'Box','off');
+
+% Fixed amplitude limits and raw-uV labels with log spacing.
+ylim(ax,FIG.ampXLim);
+yticks(ax,FIG.ampXTicks);
+yticklabels(ax,cellstr(FIG.ampXTickLabels));
+
+ax.YLimMode = 'manual';
+ax.YTickMode = 'manual';
+
+box(ax,'on');
+ax.LineWidth = 1.3;
+ax.FontSize = 16;
+
+xtickangle(ax,35);
+axis(ax,'square');
+
+saveFig(fig,fullfile(figOutDir,"Mu1Mu2_BarChart.png"),FIG);
+close(fig);
+%% Print bar values for optional PowerPoint annotations
+
+fprintf('\n--- Bar chart values in raw uV ---\n');
+fprintf(['Values are geometric means; brackets show back-transformed ' ...
+         'mean +/- SE endpoints from log10 space.\n\n']);
+
+for i = 1:nRegions
+
+    fprintf('%-8s  mu1: %.3f uV [%.3f, %.3f], n=%d; ', ...
+        char(all_reg(i)), ...
+        barMeans_uV(i,1), ...
+        barLower_uV(i,1), ...
+        barUpper_uV(i,1), ...
+        barN(i,1));
+
+    fprintf('mu2: %.3f uV [%.3f, %.3f], n=%d\n', ...
+        barMeans_uV(i,2), ...
+        barLower_uV(i,2), ...
+        barUpper_uV(i,2), ...
+        barN(i,2));
+end
 %% Subregion ANOVA + repeated-measures tests (with summary figures)
 measures  = ["mu2","muNoise"];
 statsXlsx = fullfile(figOutDir,"SubregionStats.xlsx");
@@ -1633,7 +1786,7 @@ ylabel(ax,'Probability Density (per log_{10} \muV)');
 legend(ax,'show');
 box(ax,'on'); hold(ax,'off')
 styleAxes(ax,G);
-layoutPlotLegend(ax,G.plotPx,G.legend);   % must be last
+layoutPlotLegendInside(ax,G.plotPx,G.legend);   % must be last
 end
 
 function applyPdfAxis(ax,P)
@@ -1854,4 +2007,44 @@ function saveFig(fig,file,FIG)
 % Save at a fixed DPI: PNG pixels = figure size in inches x exportDPI.
 fig.PaperPositionMode = 'auto';
 print(fig,file,'-dpng',sprintf('-r%d',FIG.exportDPI));
+end
+
+function layoutPlotLegendInside(ax,plotPx,fs)
+% Keep the existing title/axis sizing, but move the legend into the plot
+% and remove the canvas width reserved for an outside legend.
+
+layoutPlotLegend(ax,plotPx,fs);
+
+fig = ancestor(ax,'figure');
+fig.Units = 'pixels';
+ax.Units = 'pixels';
+
+plotBox = ax.InnerPosition;  % [left bottom width height] in pixels
+lgd = ax.Legend;
+
+if ~isempty(lgd)
+    lgd.Units = 'pixels';
+    lgd.Location = 'none';
+    lgd.FontSize = fs;
+    drawnow
+    legendSize = lgd.Position(3:4);
+end
+
+% Remove the outside-legend column while retaining room for axis labels.
+rightInset = ax.TightInset(3);
+outerPad = 30;
+fig.Position(3) = ceil(plotBox(1) + plotBox(3) + rightInset + outerPad);
+
+% Preserve the original plot-box dimensions after resizing.
+ax.InnerPosition = plotBox;
+
+if ~isempty(lgd)
+    gap = 12;
+    lgd.Position = [ ...
+        plotBox(1) + plotBox(3) - legendSize(1) - gap, ...
+        plotBox(2) + plotBox(4) - legendSize(2) - gap, ...
+        legendSize(1), legendSize(2)];
+end
+
+drawnow
 end
