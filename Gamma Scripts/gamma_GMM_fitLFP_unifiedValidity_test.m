@@ -5,13 +5,13 @@ close all
 
 saveDir="C:\BrewerLabResearch\GitHub\Lassers_Spike_LFP\Gamma Scripts";
 
-parent_axons_dir="C:\BrewerLabResearch\OneDrive_1_7-16-2025\downsampled tunnels\ASR\High_Gamma"; %Change b/w low and high gamma
+parent_axons_dir="C:\BrewerLabResearch\OneDrive_1_7-16-2025\downsampled tunnels\ASR\Low_Gamma"; %Change b/w low and high gamma
 axons_dir=dir(parent_axons_dir);
 axons_folders=string({axons_dir.name});
 axons_folders=axons_folders([axons_dir.isdir]);
 axons_folders=axons_folders(3:end);
 
-figOutDir = "C:\BrewerLabResearch\Presentations&Figures\GaussFitFigsASR_HighGamma"; %Change b/w low and high gamma
+figOutDir = "C:\BrewerLabResearch\Presentations&Figures\GaussFitFigsASR_LowGamma"; %Change b/w low and high gamma
 if ~isfolder(figOutDir), mkdir(figOutDir); end
 % ==========================================================================
 
@@ -114,12 +114,12 @@ for nFF=1:height(ff_axon_tbl)
     thresh_mult=1;
 
     %define max number of samples for combining LFPs
-    nsamples_combine_thresh=(1/300)*re_fs*3; %Change b/w low and high gamma
+    nsamples_combine_thresh=(1/100)*re_fs*3; %Change b/w low and high gamma
     % nsamples_combine_thresh=[];
 
     %define min lfp length as 2x shortest gamma cycle
     minLFPCycles=2; %default 2
-    minLFPLength=(1/300)*minLFPCycles*re_fs; %Change b/w low and high gamma
+    minLFPLength=(1/100)*minLFPCycles*re_fs; %Change b/w low and high gamma
 
     [LFPEndPts,LFPAmplitude,LFPHilbert]=identify_lfps(data,re_fs,t_rec,thresh_mult,minLFPLength,minLFPCycles,nsamples_combine_thresh);
     LFPAngles=wrapTo360(angle(LFPHilbert)*(180/pi));
@@ -434,8 +434,8 @@ rng('default')
 P = struct();
 P.minMu2_uV       = 10^1.2;     % same floor for low and high gamma
 P.minMu2_log      = log10(P.minMu2_uV);
-P.seedMu1         = 0.1;%0.3; %Change b/w low and high gamma
-P.seedSD1         = 0.35;%0.3; %Change b/w low and high gamma
+P.seedMu1         = 0.3;%0.1; %Change b/w low and high gamma
+P.seedSD1         = 0.3;%0.35; %Change b/w low and high gamma
 P.minWeight2      = 0.01;
 P.minCount2       = 50;
 P.minSeparation   = 2;      % mu2 > muNoise + minSeparation*SDnoise
@@ -1736,32 +1736,34 @@ ax = axes(fig); hold(ax,'on')
 pdfVals = histcounts(x,edgesLog,'Normalization','pdf');
 histogram(ax,'BinEdges',10.^edgesLog,'BinCounts',pdfVals, ...
     'FaceColor',[0.55 0.78 1.00],'EdgeColor',[0.10 0.25 0.40], ...
-    'FaceAlpha',0.65,'DisplayName','Observed data');
+    'FaceAlpha',0.65,'DisplayName','Data');
 
 pad = max(0.1*range(x),0.1);
 xg  = linspace(min(x)-pad,max(x)+pad,2000)';
 uv  = 10.^xg;
 drewMu2 = ~isempty(C) && C.valid;
 
-xline(ax,P.minMu2_uV,'k:','LineWidth',lw/2, ...
-    'DisplayName',sprintf('\\mu_2 floor (%.1f \\muV)',P.minMu2_uV));
-yline(ax,P.tailMinDensity,':','Color',[0.4 0.4 0.4],'LineWidth',lw/2, ...
-    'DisplayName',sprintf('Tail density %.2f',P.tailMinDensity));
+% Darker, more visible tail-density threshold line
+yline(ax,P.tailMinDensity,'-','Color',[0.15 0.15 0.15], ...
+    'LineWidth',lw/1.2, ...
+    'DisplayName','Tail density threshold');
 
 if drewMu2
+    % Noise and signal components
     dN = noiseDensity(M,xg);
     dS = M.w2*normpdf(xg,M.mu2,M.sd2);
-    plot(ax,uv,dN,'b-','LineWidth',lw,'DisplayName', ...
-        sprintf('Noise: \\mu_1 = %.2f \\muV (%d comp.)',10^M.muN,numel(M.noiseIdx)));
-    plot(ax,uv,dS,'r-','LineWidth',lw,'DisplayName', ...
-        sprintf('Signal: \\mu_2 = %.1f \\muV',10^M.mu2));
-    plot(ax,uv,dN+dS,'k--','LineWidth',0.67*lw,'DisplayName','Total model');
-    xline(ax,10^M.muN,'b:','LineWidth',lw/2,'HandleVisibility','off');
-    xline(ax,10^M.mu2,'r:','LineWidth',lw/2,'HandleVisibility','off');
+
+    plot(ax,uv,dN,'b-','LineWidth',lw, ...
+        'DisplayName','Noise (\mu_1)');
+    plot(ax,uv,dS,'r-','LineWidth',lw, ...
+        'DisplayName','Signal (\mu_2)');
+
+    % Optional decision boundary (kept, floor line removed above)
     if isfinite(M.bnd)
         xline(ax,10^M.bnd,'m-','LineWidth',lw, ...
-            'DisplayName',sprintf('Boundary = %.1f \\muV',10^M.bnd));
+            'DisplayName','Boundary');
     end
+
     statusLines = "PASS (" + C.validBy + "; " + M.src + ")";
     statTxt = sprintf('\\mu_1 = %.2f \\muV,  \\mu_2 = %.1f \\muV,  w_2 = %.3f', ...
         10^M.muN,10^M.mu2,M.w2);
@@ -1783,7 +1785,9 @@ applyAmpAxis(ax,P.FIG);
 applyPdfAxis(ax,P);
 xlabel(ax,'Amplitude (\muV)');
 ylabel(ax,'Probability Density (per log_{10} \muV)');
-legend(ax,'show');
+lgd = legend(ax,'show');
+lgd.Location = 'northeast';
+
 box(ax,'on'); hold(ax,'off')
 styleAxes(ax,G);
 layoutPlotLegendInside(ax,G.plotPx,G.legend);   % must be last
